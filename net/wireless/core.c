@@ -1789,6 +1789,7 @@ static int cfg80211_netdev_notifier_call(struct notifier_block *nb,
 			     !rdev->int_scan_req->notified))
 				rdev->scan_req->info.aborted = true;
 			___cfg80211_scan_done(rdev, false);
+			wiphy_work_queue(&rdev->wiphy, &rdev->scan_done_wk);
 		}
 
 		list_for_each_entry_safe(pos, tmp,
