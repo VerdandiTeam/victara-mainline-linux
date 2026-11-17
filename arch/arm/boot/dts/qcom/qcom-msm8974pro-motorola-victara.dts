@@ -555,8 +555,10 @@
                       <&pm8941_vadc VADC_REF_1250MV>,
                       <&pm8941_vadc VADC_LR_MUX1_BAT_THERM>,
                       <&pm8941_vadc VADC_GND_REF>,
-                      <&pm8941_vadc VADC_VDD_VADC>;
-        io-channel-names = "vbat", "ref-625mv", "ref-1250mv", "therm", "gnd-ref", "vdd-vadc";
+                      <&pm8941_vadc VADC_VDD_VADC>,
+                      <&pm8941_vadc VADC_DIE_TEMP>,
+                      <&pm8941_iadc 1>;
+        io-channel-names = "vbat", "ref-625mv", "ref-1250mv", "therm", "gnd-ref", "vdd-vadc", "die-temp", "iadc";
 
         qcom,fcc-temp-celsius = <(-10) 0 23 60>;
         qcom,fcc-microamp-hours = <1919000 2155000 2281000 2236000>;

@@ -13,6 +13,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
@@ -59,6 +60,14 @@
 
 #define BMS_MIN_OCV_UV			2000000
 #define BMS_DEFAULT_TEMP_DECIDEGC	250
+#define BMS_DEFAULT_DIE_TEMP_MDEGC	25000
+
+#define PM8941_REVID_REV1		0x100
+#define BMS_COMP_CHARGE_COEFF_A		15
+#define BMS_COMP_DISCHARGE_COEFF_A	(-21)
+#define BMS_COMP_COEFF_B		100000
+#define BMS_COMP_COEFF_DIV		100
+#define BMS_COMP_UNITY			1000000
 #define BMS_THERM_VREF_MV		1800
 #define BMS_FCC_TEMP_MAX		8
 #define BMS_SF_COLS_MAX			8
@@ -101,12 +110,19 @@ struct pm8941_bms {
 	struct iio_channel *therm;
 	struct iio_channel *gnd_ref;
 	struct iio_channel *vdd_vadc;
+	struct iio_channel *die_temp;
+	struct iio_channel *iadc;
 	struct delayed_work work;
 	struct mutex lock;
 
 	u32 reg;
 	u32 iadc_reg;
 	u32 rsense_uohm;
+
+	int cc_gain_num;
+	int cc_gain_den;
+	bool temp_comp;
+	int die_temp_mdegc;
 
 	int fcc_len;
 	u32 fcc_temp_degc[BMS_FCC_TEMP_MAX];
@@ -204,6 +220,21 @@ static int pm8941_bms_read_raw(struct pm8941_bms *bms, u16 *ocv_raw, s64 *cc_raw
 	return pm8941_bms_clear_cc(bms);
 }
 
+static s64 pm8941_bms_compensate(struct pm8941_bms *bms, s64 val)
+{
+	s64 coeff_a, temp_var;
+
+	val = div_s64(val * bms->cc_gain_num, bms->cc_gain_den);
+
+	if (!bms->temp_comp)
+		return val;
+
+	coeff_a = val < 0 ? BMS_COMP_CHARGE_COEFF_A : BMS_COMP_DISCHARGE_COEFF_A;
+	temp_var = div_s64(coeff_a * bms->die_temp_mdegc + BMS_COMP_COEFF_B, BMS_COMP_COEFF_DIV);
+
+	return div64_s64(val * BMS_COMP_UNITY, BMS_COMP_UNITY - temp_var);
+}
+
 static int pm8941_bms_current_ua(struct pm8941_bms *bms, int *current_ua)
 {
 	u8 vsense[2];
@@ -224,7 +255,7 @@ static int pm8941_bms_current_ua(struct pm8941_bms *bms, int *current_ua)
 		return ret2;
 
 	vsense_uv = div_s64((s64)(s16)(vsense[0] | vsense[1] << 8) * CC_UV_PER_BIT_MUL, CC_UV_PER_BIT_DIV);
-	*current_ua = -div_s64(vsense_uv * 1000000, bms->rsense_uohm);
+	*current_ua = -pm8941_bms_compensate(bms, div_s64(vsense_uv * 1000000, bms->rsense_uohm));
 
 	return 0;
 }
@@ -267,7 +298,7 @@ static s64 pm8941_bms_cc_raw_to_uah(struct pm8941_bms *bms, s64 cc_raw)
 	cc_uv = div_s64(cc_raw * CC_UV_PER_BIT_MUL, CC_UV_PER_BIT_DIV);
 	cc_pvh = div_s64(cc_uv * CC_READING_TICKS * 100000, SLEEP_CLK_HZ * SECONDS_PER_HOUR) * 10;
 
-	return div_s64(cc_pvh, bms->rsense_uohm);
+	return pm8941_bms_compensate(bms, div_s64(cc_pvh, bms->rsense_uohm));
 }
 
 static int pm8941_bms_read_temp(struct pm8941_bms *bms)
@@ -381,7 +412,10 @@ static int pm8941_bms_fcc_uah(struct pm8941_bms *bms, int temp)
 
 static int pm8941_bms_update_temp(struct pm8941_bms *bms)
 {
-	int full_pm;
+	int full_pm, die_temp;
+
+	if (bms->die_temp && !iio_read_channel_processed(bms->die_temp, &die_temp))
+		bms->die_temp_mdegc = die_temp;
 
 	bms->temp = pm8941_bms_read_temp(bms);
 	bms->fcc_now_uah = pm8941_bms_fcc_uah(bms, bms->temp);
@@ -998,6 +1032,53 @@ static int pm8941_bms_probe(struct platform_device *pdev)
 		if (IS_ERR(bms->vdd_vadc))
 			return dev_err_probe(dev, PTR_ERR(bms->vdd_vadc), "failed to get vdd-vadc channel\n");
 	}
+
+	bms->cc_gain_num = 1;
+	bms->cc_gain_den = 1;
+	bms->die_temp_mdegc = BMS_DEFAULT_DIE_TEMP_MDEGC;
+
+	bms->iadc = devm_iio_channel_get(dev, "iadc");
+	if (IS_ERR(bms->iadc)) {
+		ret = PTR_ERR(bms->iadc);
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "failed to get iadc channel\n");
+
+		bms->iadc = NULL;
+	}
+
+	if (bms->iadc) {
+		int num, den;
+
+		ret = iio_read_channel_attribute(bms->iadc, &num, &den, IIO_CHAN_INFO_CALIBSCALE);
+		if (ret != IIO_VAL_FRACTIONAL || num <= 0 || den <= 0)
+			return dev_err_probe(dev, ret < 0 ? ret : -EINVAL, "failed to read iadc calibration\n");
+
+		bms->cc_gain_num = num;
+		bms->cc_gain_den = den;
+	}
+
+	bms->die_temp = devm_iio_channel_get(dev, "die-temp");
+	if (IS_ERR(bms->die_temp)) {
+		ret = PTR_ERR(bms->die_temp);
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "failed to get die-temp channel\n");
+
+		bms->die_temp = NULL;
+	}
+
+	if (bms->die_temp) {
+		static const u8 pm8941_v3p1[] = { 0x00, 0x00, 0x01, 0x03, 0x51, 0x01 };
+		u8 revid[ARRAY_SIZE(pm8941_v3p1)];
+
+		ret = regmap_bulk_read(bms->regmap, PM8941_REVID_REV1, revid, sizeof(revid));
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read PMIC revision\n");
+
+		bms->temp_comp = !memcmp(revid, pm8941_v3p1, sizeof(revid));
+	}
+
+	dev_info(dev, "CC gain %d/%d, temperature compensation %s\n", bms->cc_gain_num, bms->cc_gain_den,
+		 bms->temp_comp ? "on" : "off");
 
 	ret = device_property_count_u32(dev, "qcom,fcc-temp-celsius");
 	if (ret > 0) {
