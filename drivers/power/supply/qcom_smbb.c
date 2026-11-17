@@ -365,8 +365,12 @@ static void smbb_set_line_flag(struct smbb_charger *chg, int irq, int flag)
 	mutex_lock(&chg->statlock);
 	if (state)
 		chg->status |= flag;
-	else
+	else if (flag != STATUS_CHG_DONE)
 		chg->status &= ~flag;
+
+	if ((state && (flag & (STATUS_CHG_GONE | STATUS_CHG_FAST | STATUS_CHG_TRKL))) ||
+	    (!state && (flag & (STATUS_USBIN_VALID | STATUS_DCIN_VALID))))
+		chg->status &= ~STATUS_CHG_DONE;
 	mutex_unlock(&chg->statlock);
 
 	dev_dbg(chg->dev, "status = %03lx\n", chg->status);
