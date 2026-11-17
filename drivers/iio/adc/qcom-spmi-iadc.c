@@ -10,6 +10,7 @@
 #include <linux/iio/iio.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -67,7 +68,11 @@
 #define IADC_NOMINAL_RSENSE			0xf4
 #define IADC_NOMINAL_RSENSE_SIGN_MASK		BIT(7)
 
+#define IADC_ATE_GAIN_CALIB			0xf5
+#define IADC_ATE_GAIN_CALIB_SIGN_MASK		BIT(7)
+
 #define IADC_REF_GAIN_MICRO_VOLTS		17857
+#define IADC_IDEAL_RAW_GAIN			3291
 
 #define IADC_INT_RSENSE_DEVIATION		15625	/* nano Ohms per bit */
 
@@ -109,6 +114,7 @@ struct iadc_chip {
 	u32		rsense[2];
 	u16		offset[2];
 	u16		gain;
+	int		sys_gain_pm;
 	struct mutex	lock;
 	struct completion complete;
 };
@@ -287,8 +293,10 @@ static int iadc_read_raw(struct iio_dev *indio_dev,
 			 int *val, int *val2, long mask)
 {
 	struct iadc_chip *iadc = iio_priv(indio_dev);
-	s32 isense_ua, vsense_uv;
-	u16 adc_raw, vsense_raw;
+	int gain_raw = (int)iadc->gain - iadc->offset[chan->channel];
+	int sys_gain_pm = chan->channel == IADC_EXT_RSENSE ? iadc->sys_gain_pm : 0;
+	s64 isense_ua, vsense_uv;
+	u16 adc_raw;
 	int ret;
 
 	switch (mask) {
@@ -299,15 +307,13 @@ static int iadc_read_raw(struct iio_dev *indio_dev,
 		if (ret < 0)
 			return ret;
 
-		vsense_raw = adc_raw - iadc->offset[chan->channel];
+		vsense_uv = (s64)((int)adc_raw - iadc->offset[chan->channel]) * IADC_REF_GAIN_MICRO_VOLTS * 1000;
+		vsense_uv = div_s64(vsense_uv, gain_raw * (1000 + sys_gain_pm));
 
-		vsense_uv = vsense_raw * IADC_REF_GAIN_MICRO_VOLTS;
-		vsense_uv /= (s32)iadc->gain - iadc->offset[chan->channel];
+		isense_ua = div_s64(vsense_uv * 1000000, iadc->rsense[chan->channel]);
 
-		isense_ua = vsense_uv / iadc->rsense[chan->channel];
-
-		dev_dbg(iadc->dev, "off %d gain %d adc %d %duV I %duA\n",
-			iadc->offset[chan->channel], iadc->gain,
+		dev_dbg(iadc->dev, "off %d gain %d sys_gain %d permille adc %d %llduV I %llduA\n",
+			iadc->offset[chan->channel], iadc->gain, sys_gain_pm,
 			adc_raw, vsense_uv, isense_ua);
 
 		*val = isense_ua;
@@ -316,6 +322,10 @@ static int iadc_read_raw(struct iio_dev *indio_dev,
 		*val = 0;
 		*val2 = 1000;
 		return IIO_VAL_INT_PLUS_MICRO;
+	case IIO_CHAN_INFO_CALIBSCALE:
+		*val = IADC_IDEAL_RAW_GAIN * 1000;
+		*val2 = gain_raw * (1000 + sys_gain_pm);
+		return IIO_VAL_FRACTIONAL;
 	}
 
 	return -EINVAL;
@@ -452,7 +462,8 @@ static const struct iio_chan_spec iadc_channels[] = {
 		.datasheet_name	= "EXTERNAL_RSENSE",
 		.channel = 1,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
-				      BIT(IIO_CHAN_INFO_SCALE),
+				      BIT(IIO_CHAN_INFO_SCALE) |
+				      BIT(IIO_CHAN_INFO_CALIBSCALE),
 		.indexed = 1,
 	},
 };
@@ -477,6 +488,7 @@ static int iadc_probe(struct platform_device *pdev)
 	struct iio_dev *indio_dev;
 	struct iadc_chip *iadc;
 	int ret, irq_eoc;
+	u32 ate_gain;
 
 	indio_dev = devm_iio_device_alloc(dev, sizeof(*iadc));
 	if (!indio_dev)
@@ -515,6 +527,14 @@ static int iadc_probe(struct platform_device *pdev)
 	dev_dbg(iadc->dev, "sense resistors %d and %d micro Ohm\n",
 		iadc->rsense[IADC_INT_RSENSE],
 		iadc->rsense[IADC_EXT_RSENSE]);
+
+	ret = regmap_read(iadc->regmap, IADC_ATE_GAIN_CALIB, &ate_gain);
+	if (ret < 0)
+		return -ENODEV;
+
+	iadc->sys_gain_pm = ate_gain & ~IADC_ATE_GAIN_CALIB_SIGN_MASK;
+	if (ate_gain & IADC_ATE_GAIN_CALIB_SIGN_MASK)
+		iadc->sys_gain_pm = -iadc->sys_gain_pm;
 
 	irq_eoc = platform_get_irq(pdev, 0);
 	if (irq_eoc == -EPROBE_DEFER)
