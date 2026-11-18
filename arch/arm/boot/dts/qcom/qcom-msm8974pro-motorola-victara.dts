@@ -252,6 +252,30 @@
         };
 };
 
+&cci {
+        status = "okay";
+};
+
+&cci_i2c1 {
+        led-controller@67 {
+                compatible = "ti,lm3646";
+                reg = <0x67>;
+
+                vio-supply = <&pm8941_lvs3>;
+
+                enable-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+                torch-gpios = <&tlmm 46 GPIO_ACTIVE_HIGH>;
+
+                pinctrl-0 = <&torch_default>;
+                pinctrl-names = "default";
+
+                led {
+                        function = LED_FUNCTION_TORCH;
+                        color = <LED_COLOR_ID_WHITE>;
+                };
+        };
+};
+
 &gpu {
         status = "okay";
 };
@@ -625,6 +649,13 @@
                 gpios = <129 GPIO_ACTIVE_HIGH>;
                 output-low;
                 line-name = "mipi-d0-sel";
+        };
+
+        torch_default: torch-default-state {
+                pins = "gpio18", "gpio46";
+                function = "gpio";
+                drive-strength = <2>;
+                bias-disable;
         };
 
         touch_default: touch-default-state {
