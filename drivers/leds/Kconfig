@@ -285,6 +285,15 @@ config LEDS_LM3642
 	  converter plus 1.5A constant current driver for a high-current
 	  white LED.
 
+config LEDS_LM3646
+	tristate "LED support for LM3646 torch"
+	depends on LEDS_CLASS && I2C && OF
+	depends on GPIOLIB
+	select REGMAP_I2C
+	help
+	  This option enables torch mode of the TI LM3646 dual flash LED
+	  driver as a LED class device.
+
 config LEDS_LM3692X
 	tristate "LED support for LM3692x Chips"
 	depends on LEDS_CLASS && I2C && OF
