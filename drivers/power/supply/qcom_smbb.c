@@ -26,9 +26,13 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/extcon-provider.h>
 #include <linux/regulator/driver.h>
 
+#define SMBB_CHG_RT_STS		0x010
+#define RT_STS_CHG_FAST		BIT(5)
+#define RT_STS_CHG_TRKL		BIT(4)
 #define SMBB_CHG_VMAX		0x040
 #define SMBB_CHG_VSAFE		0x041
 #define SMBB_CHG_CFG		0x043
@@ -124,7 +128,13 @@ struct smbb_charger {
 
 	struct regulator_desc otg_rdesc;
 	struct regulator_dev *otg_reg;
+
+	struct notifier_block psy_nb;
+	u32 resume_soc;
+	bool resuming;
 };
+
+static int charging_enabled = 1;
 
 static const unsigned int smbb_usb_extcon_cable[] = {
 	EXTCON_USB,
@@ -376,6 +386,85 @@ static void smbb_set_line_flag(struct smbb_charger *chg, int irq, int flag)
 	dev_dbg(chg->dev, "status = %03lx\n", chg->status);
 }
 
+static void smbb_resume_restore(struct smbb_charger *chg)
+{
+	mutex_lock(&chg->statlock);
+
+	if (!chg->resuming) {
+		mutex_unlock(&chg->statlock);
+		return;
+	}
+
+	chg->resuming = false;
+
+	mutex_unlock(&chg->statlock);
+
+	regmap_write(chg->regmap, chg->addr + SMBB_CHG_VBAT_DET,
+		     smbb_hw_lookup(chg->attr[ATTR_CHG_VDET], smbb_vbat_det_fn));
+}
+
+static void smbb_check_resume(struct smbb_charger *chg, struct power_supply *bat)
+{
+	union power_supply_propval cap, st;
+	unsigned long status;
+	unsigned int vdet;
+
+	if (!chg->resume_soc || !charging_enabled)
+		return;
+
+	if (power_supply_get_property(bat, POWER_SUPPLY_PROP_CAPACITY, &cap) ||
+	    power_supply_get_property(bat, POWER_SUPPLY_PROP_STATUS, &st))
+		return;
+
+	mutex_lock(&chg->statlock);
+
+	status = chg->status;
+
+	if (chg->resuming || !(status & (STATUS_USBIN_VALID | STATUS_DCIN_VALID)) || !(status & STATUS_BAT_OK) ||
+	    (status & (STATUS_CHG_FAST | STATUS_CHG_TRKL)) || st.intval == POWER_SUPPLY_STATUS_CHARGING ||
+	    cap.intval > chg->resume_soc) {
+		mutex_unlock(&chg->statlock);
+		return;
+	}
+
+	chg->resuming = true;
+
+	mutex_unlock(&chg->statlock);
+
+	vdet = 2 * chg->attr[ATTR_BAT_VMAX] - chg->attr[ATTR_CHG_VDET];
+	regmap_write(chg->regmap, chg->addr + SMBB_CHG_VBAT_DET, smbb_hw_lookup(vdet, smbb_vbat_det_fn));
+
+	dev_info(chg->dev, "resuming charging at %d%%, recharge threshold %u uV\n", cap.intval, vdet);
+}
+
+static void smbb_input_changed(struct smbb_charger *chg)
+{
+	struct power_supply *bat;
+
+	if (!(chg->status & (STATUS_USBIN_VALID | STATUS_DCIN_VALID))) {
+		smbb_resume_restore(chg);
+		return;
+	}
+
+	bat = power_supply_get_by_name("battery");
+	if (!bat)
+		return;
+
+	smbb_check_resume(chg, bat);
+	power_supply_put(bat);
+}
+
+static int smbb_psy_notifier(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct smbb_charger *chg = container_of(nb, struct smbb_charger, psy_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, "battery"))
+		smbb_check_resume(chg, psy);
+
+	return NOTIFY_OK;
+}
+
 static irqreturn_t smbb_usb_valid_handler(int irq, void *_data)
 {
 	struct smbb_charger *chg = _data;
@@ -384,6 +473,8 @@ static irqreturn_t smbb_usb_valid_handler(int irq, void *_data)
 	extcon_set_state_sync(chg->edev, EXTCON_USB,
 				chg->status & STATUS_USBIN_VALID);
 	power_supply_changed(chg->usb_psy);
+
+	smbb_input_changed(chg);
 
 	return IRQ_HANDLED;
 }
@@ -395,6 +486,8 @@ static irqreturn_t smbb_dc_valid_handler(int irq, void *_data)
 	smbb_set_line_flag(chg, irq, STATUS_DCIN_VALID);
 	if (!chg->dc_disabled)
 		power_supply_changed(chg->dc_psy);
+
+	smbb_input_changed(chg);
 
 	return IRQ_HANDLED;
 }
@@ -436,8 +529,22 @@ static irqreturn_t smbb_bat_present_handler(int irq, void *_data)
 static irqreturn_t smbb_chg_done_handler(int irq, void *_data)
 {
 	struct smbb_charger *chg = _data;
+	unsigned int rt_sts;
 
 	smbb_set_line_flag(chg, irq, STATUS_CHG_DONE);
+
+	if (!regmap_read(chg->regmap, chg->addr + SMBB_CHG_RT_STS, &rt_sts)) {
+		mutex_lock(&chg->statlock);
+
+		if ((chg->status & (STATUS_USBIN_VALID | STATUS_DCIN_VALID)) &&
+		    !(rt_sts & (RT_STS_CHG_FAST | RT_STS_CHG_TRKL)))
+			chg->status |= STATUS_CHG_DONE;
+
+		mutex_unlock(&chg->statlock);
+
+		dev_info(chg->dev, "chg-done, rt_sts 0x%02x, status 0x%03lx\n", rt_sts, chg->status);
+	}
+
 	power_supply_changed(chg->bat_psy);
 
 	return IRQ_HANDLED;
@@ -461,6 +568,10 @@ static irqreturn_t smbb_chg_fast_handler(int irq, void *_data)
 	struct smbb_charger *chg = _data;
 
 	smbb_set_line_flag(chg, irq, STATUS_CHG_FAST);
+
+	if (chg->status & STATUS_CHG_FAST)
+		smbb_resume_restore(chg);
+
 	power_supply_changed(chg->bat_psy);
 
 	return IRQ_HANDLED;
@@ -759,7 +870,6 @@ static const struct reg_off_mask_default {
 };
 
 static struct smbb_charger *smbb_param_chg;
-static int charging_enabled = 1;
 
 static int smbb_charging_enabled_set(const char *val, const struct kernel_param *kp)
 {
@@ -960,6 +1070,8 @@ static int smbb_charger_probe(struct platform_device *pdev)
 		}
 	}
 
+	of_property_read_u32(pdev->dev.of_node, "qcom,resume-soc", &chg->resume_soc);
+
 	for (i = 0; i < ARRAY_SIZE(smbb_charger_irqs); ++i) {
 		int irq;
 
@@ -1034,6 +1146,12 @@ static int smbb_charger_probe(struct platform_device *pdev)
 			return rc;
 	}
 
+	chg->psy_nb.notifier_call = smbb_psy_notifier;
+
+	rc = power_supply_reg_notifier(&chg->psy_nb);
+	if (rc)
+		return rc;
+
 	smbb_param_chg = chg;
 
 	platform_set_drvdata(pdev, chg);
@@ -1046,6 +1164,8 @@ static void smbb_charger_remove(struct platform_device *pdev)
 	struct smbb_charger *chg;
 
 	chg = platform_get_drvdata(pdev);
+
+	power_supply_unreg_notifier(&chg->psy_nb);
 
 	smbb_param_chg = NULL;
 
