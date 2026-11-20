@@ -29,8 +29,13 @@
 #define BMS_SOC_STORAGE_INVALID		0x7f
 #define BMS_IAVG_STORAGE		0xb1
 #define BMS_IAVG_STORAGE_INVALID	0xff
+#define BMS_FCC_STORAGE			0xb3
+#define BMS_FCC_CYCLE_STORAGE		0xb8
 #define BMS_CHARGE_INCREASE_STORAGE	0xbd
 #define BMS_CHARGE_CYCLE_STORAGE	0xbe
+
+#define SMBB_BAT_PRES_STATUS		0x1208
+#define SMBB_BAT_REMOVED_OFFMODE	BIT(6)
 
 #define IADC_BMS_REVISION2		0x01
 #define IADC_BMS_ADC_CH_SEL_CTL		0x48
@@ -84,6 +89,12 @@
 #define BMS_LOW_VOLTAGE_UPDATE_MS	1000
 #define BMS_UPDATE_MS			20000
 #define BMS_HOLD_US			100
+#define BMS_THROTTLE_STEP_UA		100000
+#define BMS_FCC_SAMPLES_MAX		5
+#define BMS_FCC_CYCLE_RESOLUTION	20
+#define BMS_FCC_CYCLE_RANGE		50
+#define BMS_FCC_OUTLIER_PERCENT		5
+#define BMS_FCC_MAX_PERCENT		105
 
 struct pm8941_bms_therm_point {
 	int mv;
@@ -121,6 +132,8 @@ struct pm8941_bms {
 
 	int cc_gain_num;
 	int cc_gain_den;
+	int cc_offset_ua;
+	u64 last_cc_ns;
 	bool temp_comp;
 	int die_temp_mdegc;
 
@@ -155,6 +168,28 @@ struct pm8941_bms {
 	int cycle_count;
 	int charge_increase;
 	int charge_start_soc;
+
+	bool fcc_learning;
+	int fcc_learning_soc;
+	int fcc_learning_ocv_pm;
+	int fcc_samples_max;
+	int fcc_resolution_mah;
+	int fcc_sample_count;
+	int fcc_sample_mah[BMS_FCC_SAMPLES_MAX];
+	int fcc_sample_cycles[BMS_FCC_SAMPLES_MAX];
+	int fcc_learned_uah;
+
+	bool fcc_learning_active;
+	int fcc_start_soc;
+	int fcc_start_ocv_pm;
+	int fcc_start_pm;
+	s64 fcc_cc_uah;
+
+	int throttle_temp;
+	int throttle_hyst;
+	int throttle_min_ua;
+	int max_ua;
+	int limit_ua;
 
 	bool ready;
 	int temp;
@@ -389,7 +424,7 @@ static int pm8941_bms_lookup(struct pm8941_bms *bms, int x, int temp, bool to_oc
 	return fixp_linear_interpolate(info->ocv_temp[i - 1] * 10, lo, info->ocv_temp[i] * 10, hi, temp);
 }
 
-static int pm8941_bms_fcc_uah(struct pm8941_bms *bms, int temp)
+static int pm8941_bms_table_fcc_uah(struct pm8941_bms *bms, int temp)
 {
 	int n = bms->fcc_len, i;
 
@@ -408,6 +443,16 @@ static int pm8941_bms_fcc_uah(struct pm8941_bms *bms, int temp)
 
 	return fixp_linear_interpolate((s32)bms->fcc_temp_degc[i - 1] * 10, bms->fcc_uah[i - 1],
 				       (s32)bms->fcc_temp_degc[i] * 10, bms->fcc_uah[i], temp);
+}
+
+static int pm8941_bms_fcc_uah(struct pm8941_bms *bms, int temp)
+{
+	int fcc_uah = pm8941_bms_table_fcc_uah(bms, temp);
+
+	if (!bms->fcc_learned_uah)
+		return fcc_uah;
+
+	return div_s64((s64)fcc_uah * bms->fcc_learned_uah, pm8941_bms_table_fcc_uah(bms, BMS_DEFAULT_TEMP_DECIDEGC));
 }
 
 static int pm8941_bms_update_temp(struct pm8941_bms *bms)
@@ -631,6 +676,131 @@ static void pm8941_bms_count_cycles(struct pm8941_bms *bms, int status, int capa
 	bms->charge_start_soc = -1;
 }
 
+static void pm8941_bms_apply_fcc_samples(struct pm8941_bms *bms)
+{
+	int n = bms->fcc_samples_max, i, min_cycles, max_cycles, avg = 0, outlier, sum = 0;
+
+	if (bms->fcc_sample_count < n)
+		return;
+
+	min_cycles = bms->fcc_sample_cycles[0];
+	max_cycles = bms->fcc_sample_cycles[0];
+
+	for (i = 1; i < n; i++) {
+		min_cycles = min(min_cycles, bms->fcc_sample_cycles[i]);
+		max_cycles = max(max_cycles, bms->fcc_sample_cycles[i]);
+	}
+
+	if (max_cycles - min_cycles > DIV_ROUND_UP(BMS_FCC_CYCLE_RANGE, BMS_FCC_CYCLE_RESOLUTION) * BMS_FCC_CYCLE_RESOLUTION) {
+		dev_info(bms->dev, "FCC samples span cycles %d-%d, not updating FCC\n", min_cycles, max_cycles);
+		return;
+	}
+
+	for (i = 0; i < n; i++)
+		avg += bms->fcc_sample_mah[i];
+
+	avg /= n;
+	outlier = avg * BMS_FCC_OUTLIER_PERCENT / 100;
+
+	for (i = 0; i < n; i++)
+		sum += abs(bms->fcc_sample_mah[i] - avg) > outlier ? avg : bms->fcc_sample_mah[i];
+
+	bms->fcc_learned_uah = sum / n * 1000;
+
+	dev_info(bms->dev, "learned FCC %d mAh at 25 C (table %d mAh)\n", sum / n,
+		 pm8941_bms_table_fcc_uah(bms, BMS_DEFAULT_TEMP_DECIDEGC) / 1000);
+}
+
+static void pm8941_bms_store_fcc_sample(struct pm8941_bms *bms, int fcc_mah)
+{
+	unsigned int stored_mah = DIV_ROUND_UP(fcc_mah, bms->fcc_resolution_mah);
+	unsigned int stored_cycles = DIV_ROUND_UP(bms->cycle_count, BMS_FCC_CYCLE_RESOLUTION);
+	int n = bms->fcc_samples_max, pos = 0, i;
+
+	if (stored_mah > U8_MAX || stored_cycles > U8_MAX) {
+		dev_warn(bms->dev, "FCC sample %d mAh / cycle %d does not fit the storage\n", fcc_mah, bms->cycle_count);
+		return;
+	}
+
+	if (bms->fcc_sample_count == n) {
+		for (i = 1; i < n; i++)
+			if (bms->fcc_sample_cycles[i] < bms->fcc_sample_cycles[pos])
+				pos = i;
+	} else {
+		while (bms->fcc_sample_mah[pos])
+			pos++;
+
+		bms->fcc_sample_count++;
+	}
+
+	bms->fcc_sample_mah[pos] = fcc_mah;
+	bms->fcc_sample_cycles[pos] = bms->cycle_count;
+
+	regmap_write(bms->regmap, bms->reg + BMS_FCC_STORAGE + pos, stored_mah);
+	regmap_write(bms->regmap, bms->reg + BMS_FCC_CYCLE_STORAGE + pos, stored_cycles);
+
+	dev_info(bms->dev, "FCC sample %d: %d mAh at 25 C, cycle %d (%d/%d samples)\n", pos, fcc_mah,
+		 bms->cycle_count, bms->fcc_sample_count, n);
+
+	pm8941_bms_apply_fcc_samples(bms);
+}
+
+static void pm8941_bms_learn_fcc(struct pm8941_bms *bms, int status, int capacity, int full_pm, s64 cc_delta_uah)
+{
+	int delta_pm, fcc_uah;
+	s64 new_uah;
+
+	if (!bms->fcc_learning)
+		return;
+
+	if (status == POWER_SUPPLY_STATUS_CHARGING && bms->status != POWER_SUPPLY_STATUS_CHARGING) {
+		bms->fcc_start_soc = capacity;
+		bms->fcc_start_ocv_pm = bms->ocv_pm;
+		bms->fcc_start_pm = bms->ocv_pm - div_s64(bms->cc_uah * 1000, bms->fcc_now_uah);
+		bms->fcc_cc_uah = 0;
+		bms->fcc_learning_active = true;
+
+		dev_dbg(bms->dev, "FCC learning start: soc %d%%, ocv %d permille, real %d permille\n",
+			bms->fcc_start_soc, bms->fcc_start_ocv_pm, bms->fcc_start_pm);
+		return;
+	}
+
+	if (!bms->fcc_learning_active)
+		return;
+
+	bms->fcc_cc_uah += cc_delta_uah;
+
+	if (status == POWER_SUPPLY_STATUS_CHARGING)
+		return;
+
+	bms->fcc_learning_active = false;
+
+	if (status != POWER_SUPPLY_STATUS_FULL || bms->fcc_start_soc > bms->fcc_learning_soc ||
+	    bms->fcc_start_ocv_pm > bms->fcc_learning_ocv_pm) {
+		dev_dbg(bms->dev, "FCC learning skipped: status %d, start soc %d%%, start ocv %d permille\n", status,
+			bms->fcc_start_soc, bms->fcc_start_ocv_pm);
+		return;
+	}
+
+	delta_pm = full_pm - bms->fcc_start_pm;
+	if (delta_pm <= 0)
+		return;
+
+	new_uah = div_s64(abs(bms->fcc_cc_uah) * 1000, delta_pm);
+	fcc_uah = bms->fcc_now_uah;
+
+	if (new_uah < fcc_uah / 2 || new_uah * 100 > (s64)fcc_uah * BMS_FCC_MAX_PERCENT) {
+		dev_info(bms->dev, "FCC sample %lld uAh rejected (FCC %d uAh, charged %lld uAh over %d permille)\n",
+			 new_uah, fcc_uah, abs(bms->fcc_cc_uah), delta_pm);
+		return;
+	}
+
+	new_uah = div_s64(new_uah * pm8941_bms_table_fcc_uah(bms, BMS_DEFAULT_TEMP_DECIDEGC),
+			  pm8941_bms_table_fcc_uah(bms, bms->temp));
+
+	pm8941_bms_store_fcc_sample(bms, div_s64(new_uah, 1000));
+}
+
 static void pm8941_bms_backup_soc(struct pm8941_bms *bms, int capacity)
 {
 	unsigned int soc = BMS_SOC_STORAGE_INVALID, iavg = 0;
@@ -646,10 +816,43 @@ static void pm8941_bms_backup_soc(struct pm8941_bms *bms, int capacity)
 	regmap_write(bms->regmap, bms->reg + BMS_IAVG_STORAGE, iavg);
 }
 
+static void pm8941_bms_throttle(struct pm8941_bms *bms, int status)
+{
+	union power_supply_propval val;
+	int limit_ua = bms->limit_ua;
+	int current_ua;
+
+	if (!bms->max_ua || status != POWER_SUPPLY_STATUS_CHARGING)
+		return;
+
+	if (bms->temp > bms->throttle_temp) {
+		if (!pm8941_bms_current_ua(bms, &current_ua) && current_ua > 0)
+			limit_ua = min(limit_ua, current_ua);
+
+		limit_ua = max(limit_ua - BMS_THROTTLE_STEP_UA, bms->throttle_min_ua);
+	} else if (bms->temp < bms->throttle_temp - bms->throttle_hyst) {
+		limit_ua = min(limit_ua + BMS_THROTTLE_STEP_UA, bms->max_ua);
+	}
+
+	if (limit_ua == bms->limit_ua)
+		return;
+
+	val.intval = limit_ua;
+
+	if (power_supply_set_property(bms->charger, POWER_SUPPLY_PROP_CURRENT_MAX, &val))
+		return;
+
+	dev_info(bms->dev, "battery %d.%d C, charge current limit %d mA\n", bms->temp / 10, abs(bms->temp % 10),
+		 limit_ua / 1000);
+
+	bms->limit_ua = limit_ua;
+}
+
 static void pm8941_bms_update(struct pm8941_bms *bms)
 {
 	int status, charge_now_uah, capacity, full_pm, old_temp;
 	s64 cc_delta_uah;
+	u64 now_ns;
 	bool changed;
 	u16 ocv_raw;
 	s64 cc_raw;
@@ -671,9 +874,15 @@ static void pm8941_bms_update(struct pm8941_bms *bms)
 		return;
 	}
 
+	now_ns = ktime_get_ns();
+
 	old_temp = bms->temp;
 	full_pm = pm8941_bms_update_temp(bms);
-	cc_delta_uah = pm8941_bms_cc_raw_to_uah(bms, cc_raw);
+	cc_delta_uah = pm8941_bms_cc_raw_to_uah(bms, cc_raw) +
+		       div_s64((s64)bms->cc_offset_ua * (s64)div_u64(now_ns - bms->last_cc_ns, NSEC_PER_MSEC),
+			       SECONDS_PER_HOUR * MSEC_PER_SEC);
+
+	bms->last_cc_ns = now_ns;
 
 	dev_dbg(bms->dev, "ocv_raw 0x%04x cc_raw %lld cc_uah %lld temp %d fcc %d full %d\n", ocv_raw, cc_raw,
 		cc_delta_uah, bms->temp, bms->fcc_now_uah, bms->charge_full_uah);
@@ -694,6 +903,7 @@ static void pm8941_bms_update(struct pm8941_bms *bms)
 	}
 
 	pm8941_bms_update_uuc(bms, cc_delta_uah);
+	pm8941_bms_throttle(bms, status);
 
 	capacity = pm8941_bms_capacity(bms, &charge_now_uah);
 	if (capacity < 0) {
@@ -703,6 +913,7 @@ static void pm8941_bms_update(struct pm8941_bms *bms)
 
 	capacity = pm8941_bms_low_voltage(bms, status, capacity);
 
+	pm8941_bms_learn_fcc(bms, status, capacity, full_pm, cc_delta_uah);
 	pm8941_bms_count_cycles(bms, status, capacity);
 	pm8941_bms_backup_soc(bms, capacity);
 
@@ -882,6 +1093,57 @@ static int pm8941_bms_read_cycles(struct pm8941_bms *bms)
 	return 0;
 }
 
+static int pm8941_bms_read_fcc_samples(struct pm8941_bms *bms)
+{
+	u8 mah[BMS_FCC_SAMPLES_MAX], cycles[BMS_FCC_SAMPLES_MAX];
+	int n = bms->fcc_samples_max, i, ret;
+	unsigned int soc, pres;
+
+	ret = regmap_read(bms->regmap, bms->reg + BMS_SOC_STORAGE, &soc);
+	if (!ret)
+		ret = regmap_read(bms->regmap, SMBB_BAT_PRES_STATUS, &pres);
+	if (!ret)
+		ret = regmap_bulk_read(bms->regmap, bms->reg + BMS_FCC_STORAGE, mah, n);
+	if (!ret)
+		ret = regmap_bulk_read(bms->regmap, bms->reg + BMS_FCC_CYCLE_STORAGE, cycles, n);
+	if (ret)
+		return ret;
+
+	soc = FIELD_GET(BMS_SOC_STORAGE_MASK, soc);
+
+	if (!soc || soc == BMS_SOC_STORAGE_INVALID || (pres & SMBB_BAT_REMOVED_OFFMODE)) {
+		dev_info(bms->dev, "stored SoC invalid or battery removed (0x%02x 0x%02x), discarding FCC samples\n", soc,
+			 pres);
+
+		memset(mah, 0, n);
+		memset(cycles, 0, n);
+
+		ret = regmap_bulk_write(bms->regmap, bms->reg + BMS_FCC_STORAGE, mah, n);
+		if (!ret)
+			ret = regmap_bulk_write(bms->regmap, bms->reg + BMS_FCC_CYCLE_STORAGE, cycles, n);
+
+		return ret;
+	}
+
+	for (i = 0; i < n; i++) {
+		if (!mah[i] || (mah[i] == U8_MAX && cycles[i] == U8_MAX))
+			continue;
+
+		bms->fcc_sample_mah[i] = mah[i] * bms->fcc_resolution_mah;
+		bms->fcc_sample_cycles[i] = cycles[i] * BMS_FCC_CYCLE_RESOLUTION;
+		bms->fcc_sample_count++;
+
+		dev_info(bms->dev, "FCC sample %d: %d mAh at 25 C, cycle %d\n", i, bms->fcc_sample_mah[i],
+			 bms->fcc_sample_cycles[i]);
+	}
+
+	dev_info(bms->dev, "FCC learning: %d/%d samples\n", bms->fcc_sample_count, n);
+
+	pm8941_bms_apply_fcc_samples(bms);
+
+	return 0;
+}
+
 static void pm8941_bms_restore_soc(struct pm8941_bms *bms)
 {
 	unsigned int stored, iavg;
@@ -925,6 +1187,8 @@ static int pm8941_bms_init_ocv(struct pm8941_bms *bms)
 	ret = pm8941_bms_read_raw(bms, &bms->ocv_raw, &cc_raw);
 	if (ret)
 		return ret;
+
+	bms->last_cc_ns = ktime_get_ns();
 
 	ret = regmap_read(bms->regmap, PON_WARM_RESET_REASON1, &reason1);
 	if (!ret)
@@ -1077,8 +1341,11 @@ static int pm8941_bms_probe(struct platform_device *pdev)
 		bms->temp_comp = !memcmp(revid, pm8941_v3p1, sizeof(revid));
 	}
 
-	dev_info(dev, "CC gain %d/%d, temperature compensation %s\n", bms->cc_gain_num, bms->cc_gain_den,
-		 bms->temp_comp ? "on" : "off");
+	if (!device_property_read_u32(dev, "qcom,cc-offset-microamp", &limit))
+		bms->cc_offset_ua = (s32)limit;
+
+	dev_info(dev, "CC gain %d/%d, temperature compensation %s, offset %d uA\n", bms->cc_gain_num,
+		 bms->cc_gain_den, bms->temp_comp ? "on" : "off", bms->cc_offset_ua);
 
 	ret = device_property_count_u32(dev, "qcom,fcc-temp-celsius");
 	if (ret > 0) {
@@ -1138,6 +1405,49 @@ static int pm8941_bms_probe(struct platform_device *pdev)
 
 	bms->charge_start_soc = -1;
 
+	bms->fcc_learning = device_property_read_bool(dev, "qcom,enable-fcc-learning");
+
+	if (bms->fcc_learning) {
+		u32 soc, ocv_pc, samples, resolution;
+
+		if (device_property_read_u32(dev, "qcom,min-fcc-learning-soc", &soc) ||
+		    device_property_read_u32(dev, "qcom,min-fcc-ocv-pc", &ocv_pc) ||
+		    device_property_read_u32(dev, "qcom,min-fcc-learning-samples", &samples) ||
+		    device_property_read_u32(dev, "qcom,fcc-resolution", &resolution) || !samples || !resolution)
+			return dev_err_probe(dev, -EINVAL, "bad FCC learning properties\n");
+
+		bms->fcc_learning_soc = soc;
+		bms->fcc_learning_ocv_pm = ocv_pc * 10;
+		bms->fcc_samples_max = min_t(u32, samples, BMS_FCC_SAMPLES_MAX);
+		bms->fcc_resolution_mah = resolution;
+	}
+
+	if (!device_property_read_u32(dev, "qcom,throttle-temp-decidegc", &limit)) {
+		union power_supply_propval val;
+
+		bms->throttle_temp = limit;
+
+		if (device_property_read_u32(dev, "qcom,throttle-hysteresis-decidegc", &limit))
+			limit = 0;
+
+		bms->throttle_hyst = limit;
+
+		if (device_property_read_u32(dev, "qcom,throttle-min-microamp", &limit))
+			limit = 0;
+
+		bms->throttle_min_ua = limit;
+
+		ret = power_supply_get_property(bms->charger, POWER_SUPPLY_PROP_CURRENT_MAX, &val);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read charge current limit\n");
+
+		bms->max_ua = val.intval;
+		bms->limit_ua = val.intval;
+
+		dev_info(dev, "charge throttling above %d.%d C, %d-%d mA\n", bms->throttle_temp / 10,
+			 abs(bms->throttle_temp % 10), bms->throttle_min_ua / 1000, bms->max_ua / 1000);
+	}
+
 	ret = pm8941_bms_read_cycles(bms);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read charge cycles\n");
@@ -1164,6 +1474,12 @@ static int pm8941_bms_probe(struct platform_device *pdev)
 
 	if (!pm8941_bms_lookup(bms, bms->info->voltage_max_design_uv, BMS_DEFAULT_TEMP_DECIDEGC, false))
 		return dev_err_probe(dev, -EINVAL, "battery needs ocv-capacity tables\n");
+
+	if (bms->fcc_learning) {
+		ret = pm8941_bms_read_fcc_samples(bms);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read FCC samples\n");
+	}
 
 	mutex_lock(&bms->lock);
 
