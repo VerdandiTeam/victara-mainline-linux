@@ -2280,7 +2280,7 @@ int wcn36xx_smd_set_power_params(struct wcn36xx *wcn, bool ignore_dtim)
 	 */
 	if (ignore_dtim) {
 		msg_body.ignore_dtim = 1;
-		msg_body.dtim_period = 2;
+		msg_body.dtim_period = 3;
 	}
 	msg_body.listen_interval = WCN36XX_LISTEN_INTERVAL(wcn);
 
