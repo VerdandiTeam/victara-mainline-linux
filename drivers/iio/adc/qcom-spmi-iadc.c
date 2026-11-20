@@ -6,6 +6,7 @@
 #include <linux/bitops.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/err.h>
 #include <linux/iio/iio.h>
 #include <linux/interrupt.h>
@@ -18,6 +19,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
+#include <linux/workqueue.h>
 
 /* IADC register and bit definition */
 #define IADC_REVISION2				0x1
@@ -65,6 +67,9 @@
 #define IADC_SEC_ACCESS				0xd0
 #define IADC_SEC_ACCESS_DATA			0xa5
 
+#define IADC_MSB_OFFSET				0xf2
+#define IADC_LSB_OFFSET				0xf3
+
 #define IADC_NOMINAL_RSENSE			0xf4
 #define IADC_NOMINAL_RSENSE_SIGN_MASK		BIT(7)
 
@@ -83,6 +88,8 @@
 
 #define IADC_CONV_TIME_MIN_US			2000
 #define IADC_CONV_TIME_MAX_US			2100
+
+#define IADC_CALIB_PERIOD_MS			300000
 
 #define IADC_DEF_PRESCALING			0 /* 1:1 */
 #define IADC_DEF_DECIMATION			0 /* 512 */
@@ -111,12 +118,14 @@ struct iadc_chip {
 	struct regmap	*regmap;
 	struct device	*dev;
 	bool		poll_eoc;
+	bool		ext_rsense;
 	u32		rsense[2];
 	u16		offset[2];
 	u16		gain;
 	int		sys_gain_pm;
 	struct mutex	lock;
 	struct completion complete;
+	struct delayed_work calib_work;
 };
 
 static int iadc_reset(struct iadc_chip *iadc)
@@ -377,6 +386,41 @@ static int iadc_update_offset(struct iadc_chip *iadc)
 	return 0;
 }
 
+static int iadc_write_trim(struct iadc_chip *iadc)
+{
+	u16 offset = iadc->offset[iadc->ext_rsense ? IADC_EXT_RSENSE : IADC_INT_RSENSE];
+	int ret;
+
+	ret = regmap_write(iadc->regmap, IADC_SEC_ACCESS, IADC_SEC_ACCESS_DATA);
+	if (!ret)
+		ret = regmap_write(iadc->regmap, IADC_MSB_OFFSET, offset >> 8);
+	if (!ret)
+		ret = regmap_write(iadc->regmap, IADC_SEC_ACCESS, IADC_SEC_ACCESS_DATA);
+	if (!ret)
+		ret = regmap_write(iadc->regmap, IADC_LSB_OFFSET, offset & 0xff);
+
+	return ret;
+}
+
+static void iadc_calib_work(struct work_struct *work)
+{
+	struct iadc_chip *iadc = container_of(work, struct iadc_chip, calib_work.work);
+	int ret;
+
+	mutex_lock(&iadc->lock);
+
+	ret = iadc_update_offset(iadc);
+	if (!ret)
+		ret = iadc_write_trim(iadc);
+
+	mutex_unlock(&iadc->lock);
+
+	if (ret)
+		dev_err(iadc->dev, "periodic offset calibration failed: %d\n", ret);
+
+	queue_delayed_work(system_freezable_wq, &iadc->calib_work, msecs_to_jiffies(IADC_CALIB_PERIOD_MS));
+}
+
 static int iadc_version_check(struct iadc_chip *iadc)
 {
 	u32 val;
@@ -488,6 +532,7 @@ static int iadc_probe(struct platform_device *pdev)
 	struct iio_dev *indio_dev;
 	struct iadc_chip *iadc;
 	int ret, irq_eoc;
+	u32 trim_msb, trim_lsb;
 	u32 ate_gain;
 
 	indio_dev = devm_iio_device_alloc(dev, sizeof(*iadc));
@@ -574,6 +619,26 @@ static int iadc_probe(struct platform_device *pdev)
 		dev_err(dev, "failed offset calibration\n");
 		return ret;
 	}
+
+	iadc->ext_rsense = of_property_present(node, "qcom,external-resistor-micro-ohms");
+
+	ret = regmap_read(iadc->regmap, IADC_MSB_OFFSET, &trim_msb);
+	if (!ret)
+		ret = regmap_read(iadc->regmap, IADC_LSB_OFFSET, &trim_lsb);
+	if (!ret)
+		ret = iadc_write_trim(iadc);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to write offset trim\n");
+
+	dev_info(dev, "offset trim 0x%04x -> 0x%04x (%s rsense), gain %d\n", trim_msb << 8 | trim_lsb,
+		 iadc->offset[iadc->ext_rsense ? IADC_EXT_RSENSE : IADC_INT_RSENSE],
+		 iadc->ext_rsense ? "external" : "internal", iadc->gain);
+
+	ret = devm_delayed_work_autocancel(dev, &iadc->calib_work, iadc_calib_work);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(system_freezable_wq, &iadc->calib_work, msecs_to_jiffies(IADC_CALIB_PERIOD_MS));
 
 	indio_dev->name = pdev->name;
 	indio_dev->modes = INDIO_DIRECT_MODE;
