@@ -587,7 +587,19 @@
         qcom,fcc-temp-celsius = <(-10) 0 23 60>;
         qcom,fcc-microamp-hours = <1919000 2155000 2281000 2236000>;
 
-        qcom,shutdown-soc-valid-limit-percent = <100>;
+        qcom,shutdown-soc-valid-limit-percent = <20>;
+
+        qcom,cc-offset-microamp = <65000>;
+
+        qcom,enable-fcc-learning;
+        qcom,min-fcc-learning-soc = <20>;
+        qcom,min-fcc-ocv-pc = <20>;
+        qcom,min-fcc-learning-samples = <4>;
+        qcom,fcc-resolution = <10>;
+
+        qcom,throttle-temp-decidegc = <430>;
+        qcom,throttle-hysteresis-decidegc = <20>;
+        qcom,throttle-min-microamp = <500000>;
 
         qcom,rbatt-sf-celsius = <(-10) 0 23 60>;
         qcom,rbatt-sf-capacity = <100 95 90 85 80 75 70 65 60 55 50 45 40 35 30 25 20 15 10 9 8 7 6 5 4 3 2 1 0>;
@@ -618,6 +630,8 @@
         qcom,fast-charge-high-threshold-voltage = <4200000>;
         qcom,auto-recharge-threshold-voltage = <4050000>;
         qcom,minimum-input-voltage = <4300000>;
+        qcom,jeita-extended-temp-range;
+        qcom,resume-soc = <99>;
 
         status = "okay";
 };
