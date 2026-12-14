@@ -1349,12 +1349,18 @@ static struct qcom_icc_node mas_qdss_bam = {
 	.slv_rpm_id = -1,
 };
 
+static const u16 mas_snoc_cfg_links[] = {
+	MSM8974_SNOC_SLV_OCIMEM
+};
+
 static struct qcom_icc_node mas_snoc_cfg = {
 	.name = "mas_snoc_cfg",
 	.id = MSM8974_SNOC_MAS_SNOC_CFG,
 	.buswidth = 8,
 	.mas_rpm_id = 20,
 	.slv_rpm_id = -1,
+	.num_links = ARRAY_SIZE(mas_snoc_cfg_links),
+	.links = mas_snoc_cfg_links,
 };
 
 static const u16 snoc_to_bimc_links[] = {
