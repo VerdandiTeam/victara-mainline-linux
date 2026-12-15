@@ -21,6 +21,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 #include "cpufreq-dt.h"
 
@@ -48,12 +49,34 @@ static struct private_data *cpufreq_dt_find_data(int cpu)
 	return NULL;
 }
 
-static int set_target(struct cpufreq_policy *policy, unsigned int index)
+struct set_target_args {
+	struct cpufreq_policy *policy;
+	unsigned int index;
+};
+
+static long set_target_fn(void *data)
 {
-	struct private_data *priv = policy->driver_data;
-	unsigned long freq = policy->freq_table[index].frequency;
+	struct set_target_args *args = data;
+	struct private_data *priv = args->policy->driver_data;
+	unsigned long freq = args->policy->freq_table[args->index].frequency;
 
 	return dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
+}
+
+static int set_target(struct cpufreq_policy *policy, unsigned int index)
+{
+	struct set_target_args args = { .policy = policy, .index = index };
+	long ret;
+
+	migrate_disable();
+	if (smp_processor_id() == policy->cpu) {
+		ret = set_target_fn(&args);
+		migrate_enable();
+		return ret;
+	}
+	migrate_enable();
+
+	return work_on_cpu(policy->cpu, set_target_fn, &args);
 }
 
 /*
