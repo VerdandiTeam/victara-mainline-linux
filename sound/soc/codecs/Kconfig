@@ -306,6 +306,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_UDA1334
 	imply SND_SOC_UDA1342
 	imply SND_SOC_UDA1380
+	imply SND_SOC_WCD9320
 	imply SND_SOC_WCD9335
 	imply SND_SOC_WCD934X
 	imply SND_SOC_WCD937X_SDW
@@ -2463,6 +2464,16 @@ config SND_SOC_WCD_CLASSH
 
 config SND_SOC_WCD_COMMON
 	tristate
+
+config SND_SOC_WCD9320
+	tristate "WCD9320 Codec"
+	depends on SLIMBUS
+	select REGMAP_SLIMBUS
+	select REGMAP_IRQ
+	help
+	  The WCD9320 (Taiko) is a standalone audio CODEC IC used with
+	  Qualcomm MSM8974 chipsets. Only headphone playback over SLIMbus
+	  is supported.
 
 config SND_SOC_WCD9335
 	tristate "WCD9335 Codec"
