@@ -812,6 +812,12 @@
         };
 };
 
+&venus {
+        status = "okay";
+
+        firmware-name = "venus.mdt";
+};
+
 &usb_id {
         status = "disabled";
 };
