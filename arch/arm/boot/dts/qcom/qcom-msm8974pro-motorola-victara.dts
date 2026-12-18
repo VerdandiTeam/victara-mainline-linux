@@ -141,6 +141,12 @@
                 pinctrl-0 = <&quat_mi2s_default>;
                 pinctrl-names = "default";
 
+                aux-devs = <&headset_amp>;
+                audio-routing = "Headset INL", "HPHL",
+                                "Headset INR", "HPHR",
+                                "Headphone Jack", "Headset HPL",
+                                "Headphone Jack", "Headset HPR";
+
                 mm1-dai-link {
                         link-name = "MultiMedia1";
 
@@ -162,6 +168,22 @@
 
                         codec {
                                 sound-dai = <&speaker_amp>;
+                        };
+                };
+
+                headset-dai-link {
+                        link-name = "SLIMbus";
+
+                        cpu {
+                                sound-dai = <&q6afedai SLIMBUS_0_RX>;
+                        };
+
+                        platform {
+                                sound-dai = <&q6routing>;
+                        };
+
+                        codec {
+                                sound-dai = <&wcd9320 0>;
                         };
                 };
         };
@@ -187,6 +209,21 @@
 
                 sound-name-prefix = "Speaker";
                 #sound-dai-cells = <0>;
+        };
+
+        headset_amp: headset-detect@40 {
+                compatible = "ti,tpa6165a2";
+                reg = <0x40>;
+
+                interrupts-extended = <&pm8941_gpios 22 IRQ_TYPE_EDGE_FALLING>;
+
+                vdd-supply = <&pm8941_lvs2>;
+                micvdd-supply = <&pm8941_l17>;
+
+                pinctrl-0 = <&headset_det_default>;
+                pinctrl-names = "default";
+
+                sound-name-prefix = "Headset";
         };
 };
 
@@ -558,6 +595,8 @@
 
                 pm8941_lvs1: lvs1 {};
 
+                pm8941_lvs2: lvs2 {};
+
                 pm8941_lvs3: lvs3 {};
         };
 };
@@ -571,6 +610,49 @@
         pinctrl-names = "default", "sleep";
         pinctrl-0 = <&sdc1_on>;
         pinctrl-1 = <&sdc1_off>;
+};
+
+&slim_msm {
+        status = "okay";
+
+        slim@1 {
+                reg = <1>;
+                #address-cells = <2>;
+                #size-cells = <0>;
+
+                taiko_ifd: tai-ifd@0,0 {
+                        compatible = "slim217,a0";
+                        reg = <0 0>;
+                };
+
+                wcd9320: audio-codec@1,0 {
+                        compatible = "slim217,a0";
+                        reg = <1 0>;
+
+                        clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+                        clock-names = "mclk";
+
+                        interrupts-extended = <&tlmm 72 IRQ_TYPE_LEVEL_HIGH>;
+                        interrupt-names = "intr1";
+
+                        reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
+
+                        slim-ifc-dev = <&taiko_ifd>;
+
+                        vdd-buck-supply = <&pm8941_s2>;
+                        vdd-tx-h-supply = <&pm8941_s3>;
+                        vdd-rx-h-supply = <&pm8941_s3>;
+                        vddpx-1-supply = <&pm8941_s3>;
+                        vdd-a-1p2v-supply = <&pm8941_l1>;
+                        vddcx-1-supply = <&pm8941_l1>;
+                        vddcx-2-supply = <&pm8941_l1>;
+
+                        pinctrl-0 = <&cdc_default &cdc_mclk_default>;
+                        pinctrl-names = "default";
+
+                        #sound-dai-cells = <1>;
+                };
+        };
 };
 
 &pm8941_bms {
@@ -688,6 +770,22 @@
                 };
         };
 
+        cdc_default: cdc-default-state {
+                int-pins {
+                        pins = "gpio72";
+                        function = "gpio";
+                        drive-strength = <2>;
+                        bias-disable;
+                };
+
+                reset-pins {
+                        pins = "gpio23";
+                        function = "gpio";
+                        drive-strength = <2>;
+                        bias-disable;
+                };
+        };
+
         quat_mi2s_default: quat-mi2s-default-state {
                 pins = "gpio58", "gpio59", "gpio60", "gpio61";
                 function = "qua_mi2s";
@@ -758,6 +856,26 @@
                 drive-push-pull;
                 power-source = <PM8941_GPIO_S3>;
                 qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+        };
+
+        cdc_mclk_default: cdc-mclk-default-state {
+                pins = "gpio15";
+                function = "func1";
+
+                bias-disable;
+                drive-push-pull;
+                output-high;
+                power-source = <PM8941_GPIO_S3>;
+                qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+        };
+
+        headset_det_default: headset-det-default-state {
+                pins = "gpio22";
+                function = "normal";
+
+                input-enable;
+                bias-pull-up = <PMIC_GPIO_PULL_UP_1P5>;
+                power-source = <PM8941_GPIO_S3>;
         };
 
         speaker_amp_default: speaker-amp-default-state {
