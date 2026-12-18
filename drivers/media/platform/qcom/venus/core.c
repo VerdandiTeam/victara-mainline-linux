@@ -792,6 +792,47 @@ static const struct venus_resources msm8939_res = {
 	.enc_nodename = "video-encoder",
 };
 
+static const struct freq_tbl msm8974_freq_table[] = {
+	{ 1036800, 465000000 },
+	{  783360, 465000000 },
+	{  489600, 266670000 },
+	{  244800, 133330000 },
+};
+
+static const struct reg_val msm8974_reg_preset[] = {
+	{ 0x80004, 0x00000001 },
+	{ 0x80070, 0x00011fff },
+	{ 0x80074, 0x000000a4 },
+	{ 0x800a8, 0x00001fff },
+	{ 0x80124, 0x00000003 },
+	{ 0xe0020, 0x05555556 },
+	{ 0xe0024, 0x00000000 },
+};
+
+static const struct venus_resources msm8974_res = {
+	.freq_tbl = msm8974_freq_table,
+	.freq_tbl_size = ARRAY_SIZE(msm8974_freq_table),
+	.reg_tbl = msm8974_reg_preset,
+	.reg_tbl_size = ARRAY_SIZE(msm8974_reg_preset),
+	.clks = { "core", "iface", "bus", },
+	.clks_num = 3,
+	.max_load = 1281600,
+	.hfi_version = HFI_VERSION_1XX,
+	.vmem_id = VIDC_RESOURCE_NONE,
+	.vmem_size = 0,
+	.vmem_addr = 0,
+	.cp_start = 0,
+	.cp_size = 0x5dc00000,
+	.cp_nonpixel_start = 0x1000000,
+	.cp_nonpixel_size = 0x24800000,
+	.dma_mask = 0xdcc00000 - 1,
+	.fwname = "qcom/venus-1.0/venus.mbn",
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_HEVC | HFI_VIDEO_CODEC_SPARK,
+	.enc_codec_blacklist = HFI_VIDEO_CODEC_HEVC,
+	.dec_nodename = "video-decoder",
+	.enc_nodename = "video-encoder",
+};
+
 static const struct freq_tbl msm8996_freq_table[] = {
 	{ 1944000, 520000000 },	/* 4k UHD @ 60 (decode only) */
 	{  972000, 520000000 },	/* 4k UHD @ 30 */
@@ -1233,6 +1274,7 @@ static const struct venus_resources qcm2290_res = {
 static const struct of_device_id venus_dt_match[] = {
 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
 	{ .compatible = "qcom,msm8939-venus", .data = &msm8939_res, },
+	{ .compatible = "qcom,msm8974-venus", .data = &msm8974_res, },
 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
 	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
 #if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))

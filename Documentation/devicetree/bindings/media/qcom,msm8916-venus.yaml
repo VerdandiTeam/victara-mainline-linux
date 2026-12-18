@@ -18,7 +18,9 @@ allOf:
 
 properties:
   compatible:
-    const: qcom,msm8916-venus
+    enum:
+      - qcom,msm8916-venus
+      - qcom,msm8974-venus
 
   power-domains:
     maxItems: 1
@@ -34,6 +36,13 @@ properties:
 
   iommus:
     maxItems: 1
+
+  interconnects:
+    maxItems: 1
+
+  interconnect-names:
+    items:
+      - const: video-mem
 
   video-decoder:
     type: object
