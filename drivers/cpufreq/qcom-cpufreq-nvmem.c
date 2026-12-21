@@ -32,6 +32,8 @@
 
 #include <dt-bindings/arm/qcom,ids.h>
 
+#include "cpufreq-dt.h"
+
 enum ipq806x_versions {
 	IPQ8062_VERSION = 0,
 	IPQ8064_VERSION,
@@ -54,6 +56,7 @@ struct qcom_cpufreq_match_data {
 			   struct qcom_cpufreq_drv *drv);
 	const char **pd_names;
 	unsigned int num_pd_names;
+	bool target_on_policy_cpu;
 };
 
 struct qcom_cpufreq_drv_cpu {
@@ -447,6 +450,11 @@ static const struct qcom_cpufreq_match_data match_data_krait = {
 	.get_version = qcom_cpufreq_krait_name_version,
 };
 
+static const struct qcom_cpufreq_match_data match_data_msm8974 = {
+	.get_version = qcom_cpufreq_krait_name_version,
+	.target_on_policy_cpu = true,
+};
+
 static const struct qcom_cpufreq_match_data match_data_msm8909 = {
 	.get_version = qcom_cpufreq_simple_get_version,
 	.pd_names = (const char *[]) { "perf" },
@@ -484,6 +492,7 @@ static void qcom_cpufreq_suspend_pd_devs(struct qcom_cpufreq_drv *drv, unsigned 
 
 static int qcom_cpufreq_probe(struct platform_device *pdev)
 {
+	struct cpufreq_dt_platform_data dt_data = {};
 	struct qcom_cpufreq_drv *drv;
 	struct nvmem_cell *speedbin_nvmem;
 	struct device *cpu_dev;
@@ -574,8 +583,9 @@ static int qcom_cpufreq_probe(struct platform_device *pdev)
 		}
 	}
 
-	cpufreq_dt_pdev = platform_device_register_simple("cpufreq-dt", -1,
-							  NULL, 0);
+	dt_data.target_on_policy_cpu = drv->data->target_on_policy_cpu;
+	cpufreq_dt_pdev = platform_device_register_data(NULL, "cpufreq-dt", -1,
+							&dt_data, sizeof(dt_data));
 	if (!IS_ERR(cpufreq_dt_pdev)) {
 		platform_set_drvdata(pdev, drv);
 		return 0;
@@ -641,7 +651,7 @@ static const struct of_device_id qcom_cpufreq_match_list[] __initconst __maybe_u
 	{ .compatible = "qcom,apq8064", .data = &match_data_krait },
 	{ .compatible = "qcom,ipq9574", .data = &match_data_kryo },
 	{ .compatible = "qcom,ipq9650", .data = &match_data_kryo },
-	{ .compatible = "qcom,msm8974", .data = &match_data_krait },
+	{ .compatible = "qcom,msm8974", .data = &match_data_msm8974 },
 	{ .compatible = "qcom,msm8960", .data = &match_data_krait },
 	{},
 };

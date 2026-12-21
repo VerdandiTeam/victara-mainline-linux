@@ -21,6 +21,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 #include "cpufreq-dt.h"
 
@@ -54,6 +55,34 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
 	unsigned long freq = policy->freq_table[index].frequency;
 
 	return dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
+}
+
+struct set_target_args {
+	struct cpufreq_policy *policy;
+	unsigned int index;
+};
+
+static long set_target_fn(void *data)
+{
+	struct set_target_args *args = data;
+
+	return set_target(args->policy, args->index);
+}
+
+static int set_target_on_policy_cpu(struct cpufreq_policy *policy, unsigned int index)
+{
+	struct set_target_args args = { .policy = policy, .index = index };
+	int ret;
+
+	migrate_disable();
+	if (smp_processor_id() == policy->cpu) {
+		ret = set_target(policy, index);
+		migrate_enable();
+		return ret;
+	}
+	migrate_enable();
+
+	return work_on_cpu(policy->cpu, set_target_fn, &args);
 }
 
 /*
@@ -292,6 +321,9 @@ static int dt_cpufreq_probe(struct platform_device *pdev)
 	if (data) {
 		if (data->have_governor_per_policy)
 			dt_cpufreq_driver.flags |= CPUFREQ_HAVE_GOVERNOR_PER_POLICY;
+
+		if (data->target_on_policy_cpu)
+			dt_cpufreq_driver.target_index = set_target_on_policy_cpu;
 
 		dt_cpufreq_driver.resume = data->resume;
 		if (data->suspend)
