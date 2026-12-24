@@ -590,15 +590,16 @@ static irqreturn_t smbb_chg_trkl_handler(int irq, void *_data)
 static const struct smbb_irq {
 	const char *name;
 	irqreturn_t (*handler)(int, void *);
+	bool wake;
 } smbb_charger_irqs[] = {
 	{ "chg-done", smbb_chg_done_handler },
 	{ "chg-fast", smbb_chg_fast_handler },
 	{ "chg-trkl", smbb_chg_trkl_handler },
 	{ "bat-temp-ok", smbb_bat_temp_handler },
 	{ "bat-present", smbb_bat_present_handler },
-	{ "chg-gone", smbb_chg_gone_handler },
-	{ "usb-valid", smbb_usb_valid_handler },
-	{ "dc-valid", smbb_dc_valid_handler },
+	{ "chg-gone", smbb_chg_gone_handler, true },
+	{ "usb-valid", smbb_usb_valid_handler, true },
+	{ "dc-valid", smbb_dc_valid_handler, true },
 };
 
 static int smbb_usbin_get_property(struct power_supply *psy,
@@ -1086,7 +1087,12 @@ static int smbb_charger_probe(struct platform_device *pdev)
 				smbb_charger_irqs[i].name, chg);
 		if (rc)
 			return rc;
+
+		if (smbb_charger_irqs[i].wake)
+			enable_irq_wake(irq);
 	}
+
+	device_init_wakeup(&pdev->dev, true);
 
 	/*
 	 * otg regulator is used to control VBUS voltage direction
