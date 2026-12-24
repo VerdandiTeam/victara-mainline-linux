@@ -254,6 +254,38 @@
 
                 sound-name-prefix = "Headset";
         };
+
+        nfc@76 {
+                compatible = "brcm,bcm20795";
+                reg = <0x76>;
+
+                interrupts-extended = <&tlmm 34 IRQ_TYPE_LEVEL_HIGH>;
+
+                enable-gpios = <&tlmm 13 GPIO_ACTIVE_HIGH>;
+                wake-gpios = <&tlmm 31 GPIO_ACTIVE_LOW>;
+
+                pinctrl-0 = <&nfc_default>;
+                pinctrl-names = "default";
+
+                brcm,rf-config = [ b9 64 01 00 ff ff 50 00 8b 13 00 10 33 07 00 00
+                                    00 00 0a 00 00 00 0a 00 0c 00 04 00 00 00 00 03
+                                    00 00 00 03 00 0c 00 00 0d 00 00 00 00 00 00 00
+                                    00 00 00 33 23 00 00 00 00 00 00 00 00 00 00 00
+                                    00 00 00 00 00 00 00 00 00 00 00 00 03 00 02 53
+                                    3b 0f 00 00 00 00 00 00 00 00 00 00 00 00 04 00
+                                    00 00 0e 00 00 00
+                                    b0 05 01 03 03 03 08
+                                    b5 03 01 03 ff
+                                    c9 0d 24 00 00 00 01 00 bb 00 e4 00 0a 01 02
+                                    d6 0d 00 02 00 00 00 00 00 01 00 01 5a 00 8a
+                                    b2 02 b8 0b
+                                    c8 1e 06 1f 00 0a 02 30 00 04 24 00 1c 00 75 00
+                                    77 00 76 00 1c 00 03 00 0a 00 56 01 00 00 40 04
+                                    d7 01 07
+                                    dd 14 00 00 00 38 16 40 40 00 00 80 00 40 24 27
+                                    0a 67 20 00 52 20
+                                    ca 05 00 00 00 00 18 ];
+        };
 };
 
 &blsp1_i2c5 {
@@ -841,6 +873,13 @@
                         drive-strength = <2>;
                         bias-disable;
                 };
+        };
+
+        nfc_default: nfc-default-state {
+                pins = "gpio13", "gpio31", "gpio34";
+                function = "gpio";
+                drive-strength = <2>;
+                bias-pull-down;
         };
 
         quat_mi2s_default: quat-mi2s-default-state {
