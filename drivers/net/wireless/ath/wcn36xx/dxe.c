@@ -142,6 +142,7 @@ int wcn36xx_dxe_alloc_ctl_blks(struct wcn36xx *wcn)
 		goto out_err;
 
 	/* Initialize SMSM state  Clear TX Enable RING EMPTY STATE */
+	wcn->tx_kick = false;
 	ret = qcom_smem_state_update_bits(wcn->tx_enable_state,
 					  WCN36XX_SMSM_WLAN_TX_ENABLE |
 					  WCN36XX_SMSM_WLAN_TX_RINGS_EMPTY,
@@ -833,9 +834,11 @@ int wcn36xx_dxe_tx_frame(struct wcn36xx *wcn,
 	 * notify chip about new frame through SMSM bus.
 	 */
 	if (is_low &&  vif_priv->pw_state == WCN36XX_BMPS) {
-		qcom_smem_state_update_bits(wcn->tx_rings_empty_state,
+		wcn->tx_kick = !wcn->tx_kick;
+		qcom_smem_state_update_bits(wcn->tx_enable_state,
 					    WCN36XX_SMSM_WLAN_TX_ENABLE,
-					    WCN36XX_SMSM_WLAN_TX_ENABLE);
+					    wcn->tx_kick ?
+					    WCN36XX_SMSM_WLAN_TX_ENABLE : 0);
 	} else {
 		/* indicate End Of Packet and generate interrupt on descriptor
 		 * done.
