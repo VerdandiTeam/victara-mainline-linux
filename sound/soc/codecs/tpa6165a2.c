@@ -436,6 +436,8 @@ static int tpa6165_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable supplies\n");
 
+	usleep_range(10000, 11000);
+
 	ret = regmap_read(tpa->regmap, TPA6165_REG_REV_ID, &rev);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read revision\n");
