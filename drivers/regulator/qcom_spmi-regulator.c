@@ -2514,6 +2514,7 @@ static int qcom_spmi_regulator_probe(struct platform_device *pdev)
 	struct device_node *node = pdev->dev.of_node;
 	struct device_node *saw, *reg_node;
 	void __iomem *saw_base;
+	struct resource saw_res;
 	struct property *reg_prop;
 	int ret, lenp;
 	struct list_head *vreg_list;
@@ -2534,10 +2535,16 @@ static int qcom_spmi_regulator_probe(struct platform_device *pdev)
 
 	saw = of_parse_phandle(node, "qcom,saw-reg", 0);
 	if (saw) {
-		saw_base = devm_of_iomap(dev, saw, 0, NULL);
+		ret = of_address_to_resource(saw, 0, &saw_res);
 		of_node_put(saw);
-		if (IS_ERR(saw_base))
-			return dev_err_probe(dev, PTR_ERR(saw_base),
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to get the SAW address\n");
+
+		saw_base = devm_ioremap(dev, saw_res.start,
+					resource_size(&saw_res));
+		if (!saw_base)
+			return dev_err_probe(dev, -ENOMEM,
 					     "failed to map the SAW\n");
 
 		saw_regmap = devm_regmap_init_mmio(dev, saw_base,
