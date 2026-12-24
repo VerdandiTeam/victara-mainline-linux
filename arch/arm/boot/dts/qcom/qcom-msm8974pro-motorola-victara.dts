@@ -364,6 +364,7 @@
 };
 
 &pronto {
+        compatible = "qcom,pronto-v1-pil", "qcom,pronto";
         status = "okay";
 
         vddmx-supply = <&pm8841_s1>;
