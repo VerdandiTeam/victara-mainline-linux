@@ -6,6 +6,7 @@
 #include <dt-bindings/input/ti-drv260x.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
 #include <dt-bindings/soc/qcom,apr.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
@@ -765,6 +766,12 @@
         io-channels = <&pm8941_vadc VADC_USBIN>;
         io-channel-names = "usbin";
 
+        pinctrl-names = "default";
+        pinctrl-0 = <&usb_id_default>;
+
+        id-gpios = <&pm8941_mpps 2 GPIO_ACTIVE_LOW>;
+        id-supply = <&pm8941_l17>;
+
         status = "okay";
 };
 
@@ -875,7 +882,7 @@
 &usb {          
         phys = <&usb_hs1_phy>;
         phy-select = <&tcsr 0xb000 0>;
-        extcon = <&smbb>;
+        extcon = <&smbb>, <&smbb>;
         vbus-supply = <&chg_otg>;
         io-channels = <&pm8941_vadc VADC_USBIN>;
         io-channel-names = "vbus";
@@ -895,6 +902,17 @@
         
         extcon = <&smbb>;
         qcom,init-seq = /bits/ 8 <0x1 0x64>;
+};
+
+&pm8941_mpps {
+        usb_id_default: usb-id-default-state {
+                pins = "mpp2";
+                function = "digital";
+
+                input-enable;
+                bias-disable;
+                power-source = <PM8941_MPP_S3>;
+        };
 };
 
 &pm8941_gpios {

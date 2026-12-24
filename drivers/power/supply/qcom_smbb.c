@@ -16,7 +16,9 @@
  *  - HF-Buck
  */
 
+#include <linux/devm-helpers.h>
 #include <linux/errno.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -75,6 +77,8 @@
 #define OVP_CTL_VALID_DEB_20MS	GENMASK(1, 0)
 #define SMBB_USB_OTG_CTL	0x348
 #define OTG_CTL_EN		BIT(0)
+
+#define SMBB_ID_DEBOUNCE_MS	150
 #define SMBB_USB_ENUM_TIMER_STOP 0x34e
 #define ENUM_TIMER_STOP		BIT(0)
 #define SMBB_USB_SEC_ACCESS	0x3d0
@@ -117,6 +121,9 @@ struct smbb_charger {
 	struct device *dev;
 	struct extcon_dev *edev;
 	struct iio_channel *usbin;
+	struct gpio_desc *id_gpiod;
+	struct delayed_work id_work;
+	bool host;
 
 	bool dc_disabled;
 	bool jeita_ext_temp;
@@ -144,6 +151,7 @@ static int charging_enabled = 1;
 
 static const unsigned int smbb_usb_extcon_cable[] = {
 	EXTCON_USB,
+	EXTCON_USB_HOST,
 	EXTCON_NONE,
 };
 
@@ -471,9 +479,37 @@ static int smbb_psy_notifier(struct notifier_block *nb, unsigned long event, voi
 	return NOTIFY_OK;
 }
 
+static void smbb_queue_id_work(struct smbb_charger *chg)
+{
+	if (chg->id_gpiod)
+		mod_delayed_work(system_power_efficient_wq, &chg->id_work, msecs_to_jiffies(SMBB_ID_DEBOUNCE_MS));
+}
+
+static void smbb_id_work(struct work_struct *work)
+{
+	struct smbb_charger *chg = container_of(work, struct smbb_charger, id_work.work);
+	bool host = gpiod_get_value_cansleep(chg->id_gpiod) > 0;
+
+	if (host == chg->host || (host && (chg->status & STATUS_USBIN_VALID)))
+		return;
+
+	chg->host = host;
+	extcon_set_state_sync(chg->edev, EXTCON_USB_HOST, host);
+}
+
+static irqreturn_t smbb_id_handler(int irq, void *_data)
+{
+	smbb_queue_id_work(_data);
+
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t smbb_usb_valid_handler(int irq, void *_data)
 {
 	struct smbb_charger *chg = _data;
+
+	if (chg->host)
+		return IRQ_HANDLED;
 
 	smbb_set_line_flag(chg, irq, STATUS_USBIN_VALID);
 
@@ -482,6 +518,8 @@ static irqreturn_t smbb_usb_valid_handler(int irq, void *_data)
 
 		if (chg->attr[ATTR_VIN_MIN] != chg->vin_min)
 			smbb_charger_attr_write(chg, ATTR_VIN_MIN, chg->vin_min);
+
+		smbb_queue_id_work(chg);
 	}
 
 	extcon_set_state_sync(chg->edev, EXTCON_USB,
@@ -994,6 +1032,13 @@ static int smbb_chg_otg_enable(struct regulator_dev *rdev)
 	struct smbb_charger *chg = rdev_get_drvdata(rdev);
 	int rc;
 
+	if (!(chg->status & STATUS_DCIN_VALID)) {
+		rc = regmap_update_bits(chg->regmap, chg->addr + SMBB_CHG_CTRL,
+					CTRL_ON_BAT_FORCE, CTRL_ON_BAT_FORCE);
+		if (rc)
+			return rc;
+	}
+
 	rc = regmap_update_bits(chg->regmap, chg->addr + SMBB_USB_OTG_CTL,
 				OTG_CTL_EN, OTG_CTL_EN);
 	if (rc)
@@ -1008,9 +1053,13 @@ static int smbb_chg_otg_disable(struct regulator_dev *rdev)
 
 	rc = regmap_update_bits(chg->regmap, chg->addr + SMBB_USB_OTG_CTL,
 				OTG_CTL_EN, 0);
-	if (rc)
+	if (rc) {
 		dev_err(chg->dev, "failed to update OTG_CTL\n");
-	return rc;
+		return rc;
+	}
+
+	return regmap_update_bits(chg->regmap, chg->addr + SMBB_CHG_CTRL, CTRL_ON_BAT_FORCE,
+				  charging_enabled ? 0 : CTRL_ON_BAT_FORCE);
 }
 
 static int smbb_chg_otg_is_enabled(struct regulator_dev *rdev)
@@ -1059,6 +1108,16 @@ static int smbb_charger_probe(struct platform_device *pdev)
 		if (PTR_ERR(chg->usbin) != -ENODEV)
 			return PTR_ERR(chg->usbin);
 		chg->usbin = NULL;
+	}
+
+	chg->id_gpiod = devm_gpiod_get_optional(&pdev->dev, "id", GPIOD_IN);
+	if (IS_ERR(chg->id_gpiod))
+		return PTR_ERR(chg->id_gpiod);
+
+	if (chg->id_gpiod) {
+		rc = devm_regulator_get_enable_optional(&pdev->dev, "id");
+		if (rc && rc != -ENODEV)
+			return rc;
 	}
 
 	rc = of_property_read_u32(pdev->dev.of_node, "reg", &chg->addr);
@@ -1124,6 +1183,10 @@ static int smbb_charger_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to register extcon device\n");
 		return rc;
 	}
+
+	rc = devm_delayed_work_autocancel(&pdev->dev, &chg->id_work, smbb_id_work);
+	if (rc)
+		return rc;
 
 	if (!chg->dc_disabled) {
 		dc_cfg.drv_data = chg;
@@ -1226,6 +1289,22 @@ static int smbb_charger_probe(struct platform_device *pdev)
 		return rc;
 
 	smbb_param_chg = chg;
+
+	if (chg->id_gpiod) {
+		int irq = gpiod_to_irq(chg->id_gpiod);
+
+		if (irq < 0)
+			return irq;
+
+		rc = devm_request_threaded_irq(&pdev->dev, irq, NULL, smbb_id_handler,
+				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+				"usb-id", chg);
+		if (rc)
+			return rc;
+
+		enable_irq_wake(irq);
+		smbb_queue_id_work(chg);
+	}
 
 	platform_set_drvdata(pdev, chg);
 
