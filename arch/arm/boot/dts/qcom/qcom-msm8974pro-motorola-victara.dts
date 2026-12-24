@@ -629,7 +629,7 @@
                         compatible = "slim217,a0";
                         reg = <1 0>;
 
-                        clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+                        clocks = <&pm8941_clkdiv 1>;
                         clock-names = "mclk";
 
                         interrupts-extended = <&tlmm 72 IRQ_TYPE_LEVEL_HIGH>;
@@ -652,6 +652,20 @@
 
                         #sound-dai-cells = <1>;
                 };
+        };
+};
+
+&pm8941_0 {
+        pm8941_clkdiv: clock-controller@5b00 {
+                compatible = "qcom,spmi-clkdiv";
+                reg = <0x5b00>;
+                clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+                clock-names = "xo";
+                #clock-cells = <1>;
+                qcom,num-clkdivs = <1>;
+
+                assigned-clocks = <&pm8941_clkdiv 1>;
+                assigned-clock-rates = <9600000>;
         };
 };
 
