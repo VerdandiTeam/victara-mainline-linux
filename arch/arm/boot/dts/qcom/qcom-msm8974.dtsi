@@ -2390,8 +2390,9 @@
 			power-domains = <&mmcc VENUS0_GDSC>;
 			clocks = <&mmcc VENUS0_VCODEC0_CLK>,
 				 <&mmcc VENUS0_AHB_CLK>,
-				 <&mmcc VENUS0_AXI_CLK>;
-			clock-names = "core", "iface", "bus";
+				 <&mmcc VENUS0_AXI_CLK>,
+				 <&mmcc VENUS0_OCMEMNOC_CLK>;
+			clock-names = "core", "iface", "bus", "mem";
 			interconnects = <&mmssnoc MNOC_MAS_VIDEO_P0 &bimc BIMC_SLV_EBI_CH0 RPM_ALWAYS_TAG>;
 			interconnect-names = "video-mem";
 			iommus = <&venus_iommu 0>;
