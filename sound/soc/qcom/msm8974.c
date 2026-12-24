@@ -32,7 +32,7 @@ static int msm8974_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd, struct sn
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
 	snd_mask_none(fmt);
-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+	snd_mask_set_format(fmt, rtd->dai_link->id == SLIMBUS_0_RX ? SNDRV_PCM_FORMAT_S24_LE : SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
 }
