@@ -1492,7 +1492,7 @@ int nci_core_ntf_packet(struct nci_dev *ndev, __u16 opcode,
 				 ndev->ops->n_core_ops);
 }
 
-static bool nci_valid_size(struct sk_buff *skb)
+static bool nci_valid_size(const struct nci_dev *ndev, struct sk_buff *skb)
 {
 	BUILD_BUG_ON(NCI_CTRL_HDR_SIZE != NCI_DATA_HDR_SIZE);
 	unsigned int hdr_size = NCI_CTRL_HDR_SIZE;
@@ -1506,6 +1506,12 @@ static bool nci_valid_size(struct sk_buff *skb)
 		/* Allow zero length in proprietary notifications (0x20 - 0x3F). */
 		if (nci_opcode_oid(nci_opcode(skb->data)) >= 0x20 &&
 		    nci_mt(skb->data) == NCI_MT_NTF_PKT)
+			return true;
+
+		if (nci_mt(skb->data) == NCI_MT_DATA_PKT &&
+		    nci_conn_id(skb->data) == NCI_STATIC_RF_CONN_ID &&
+		    (ndev->target_active_prot == NFC_PROTO_ISO14443 ||
+		     ndev->target_active_prot == NFC_PROTO_ISO14443_B))
 			return true;
 
 		/* Disallow zero length otherwise. */
@@ -1568,7 +1574,7 @@ static void nci_rx_work(struct work_struct *work)
 		nfc_send_to_raw_sock(ndev->nfc_dev, skb,
 				     RAW_PAYLOAD_NCI, NFC_DIRECTION_RX);
 
-		if (!nci_valid_size(skb)) {
+		if (!nci_valid_size(ndev, skb)) {
 			kfree_skb(skb);
 			continue;
 		}
