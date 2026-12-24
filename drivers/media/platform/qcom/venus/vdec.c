@@ -1121,13 +1121,33 @@ static int vdec_start_output(struct venus_inst *inst)
 		if (inst->next_buf_last) {
 			inst->codec_state = VENUS_DEC_STATE_DRC;
 		} else {
+			struct vb2_queue *dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+			bool cap_restarted;
+
 			inst->codec_state = VENUS_DEC_STATE_DECODING;
+
+			/*
+			 * The capture queue was restarted while the output queue
+			 * was still off. vdec_start_capture() returned early then,
+			 * so the capture buffers are queued in the driver but the
+			 * firmware has none of them.
+			 */
+			cap_restarted = !inst->streamon_cap && !inst->reconfig &&
+					vb2_start_streaming_called(dst_vq);
+			if (cap_restarted)
+				inst->streamon_cap = 1;
 
 			if (inst->streamon_cap) {
 				ret = venus_helper_queue_dpb_bufs(inst);
 				if (ret)
 					return ret;
 			}
+
+			if (cap_restarted)
+				venus_helper_process_initial_cap_bufs(inst);
+
+			/* buffers that waited for a reference dropped by the flush */
+			schedule_work(&inst->delayed_process_work);
 		}
 		goto done;
 	}
@@ -1288,10 +1308,15 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vdec_stop_capture(inst);
-	else
+		/* every capture buffer goes back to userspace */
+		venus_helper_drop_buf_refs(inst, true);
+	} else {
 		ret = vdec_stop_output(inst);
+		/* flushed: the firmware keeps no reference frames */
+		venus_helper_drop_buf_refs(inst, false);
+	}
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 

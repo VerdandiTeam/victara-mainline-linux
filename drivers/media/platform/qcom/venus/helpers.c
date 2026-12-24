@@ -1403,13 +1403,43 @@ static int is_buf_refed(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	if (buf->flags & HFI_BUFFERFLAG_READONLY) {
-		list_add_tail(&buf->ref_list, &inst->delayed_process);
+		/* a buffer must not be linked twice */
+		if (list_empty(&buf->ref_list))
+			list_add_tail(&buf->ref_list, &inst->delayed_process);
 		schedule_work(&inst->delayed_process_work);
 		return 1;
 	}
 
 	return 0;
 }
+
+/**
+ * venus_helper_drop_buf_refs() - forget firmware references to capture buffers
+ * @inst: decoder instance, inst->lock held
+ * @unlink: the capture queue is being stopped, empty the delayed list as well
+ *
+ * A flush makes the firmware drop its reference frames and a stopped capture
+ * queue returns every buffer to userspace, so neither HFI_BUFFERFLAG_READONLY
+ * nor a place on inst->delayed_process may survive them.
+ *
+ * With @unlink false the delayed buffers stay linked, now unmarked, and
+ * delayed_process_buf_func() gives them to the firmware once both queues are
+ * streaming again.
+ */
+void venus_helper_drop_buf_refs(struct venus_inst *inst, bool unlink)
+{
+	struct venus_buffer *buf, *n;
+
+	list_for_each_entry(buf, &inst->registeredbufs, reg_list)
+		buf->flags &= ~HFI_BUFFERFLAG_READONLY;
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
+		buf->flags &= ~HFI_BUFFERFLAG_READONLY;
+		if (unlink)
+			list_del_init(&buf->ref_list);
+	}
+}
+EXPORT_SYMBOL_GPL(venus_helper_drop_buf_refs);
 
 struct vb2_v4l2_buffer *
 venus_helper_find_buf(struct venus_inst *inst, unsigned int type, u32 idx)
@@ -1449,6 +1479,8 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	buf->flags = 0;
+	INIT_LIST_HEAD(&buf->ref_list);
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);
@@ -1509,6 +1541,15 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 		return;
 
 	cache_payload(inst, vb);
+
+	/*
+	 * Decoder seek with the capture queue restarted before the output queue:
+	 * vdec_start_output() hands these buffers to the firmware.
+	 */
+	if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+	    V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+	    inst->codec_state == VENUS_DEC_STATE_SEEK && !inst->streamon_cap)
+		return;
 
 	if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
 	    !(inst->streamon_out && inst->streamon_cap))
