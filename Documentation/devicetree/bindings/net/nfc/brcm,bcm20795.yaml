@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/nfc/brcm,bcm20795.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Broadcom BCM20795 NCI NFC Controller
+
+maintainers:
+  - Michał Szczepaniak <m.szczepaniak.000@gmail.com>
+
+properties:
+  compatible:
+    const: brcm,bcm20795
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: Output GPIO pin connected to REG_PU, powers the chip up
+
+  wake-gpios:
+    maxItems: 1
+    description: Output GPIO pin connected to NFC_WAKE, keeps the chip awake
+
+  brcm,rf-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description:
+      Antenna and board specific NCI configuration parameters, as a list of
+      parameter ID, length and value, applied after the controller is
+      initialized.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - enable-gpios
+  - wake-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        nfc@76 {
+            compatible = "brcm,bcm20795";
+            reg = <0x76>;
+
+            interrupt-parent = <&tlmm>;
+            interrupts = <34 IRQ_TYPE_LEVEL_HIGH>;
+
+            enable-gpios = <&tlmm 13 GPIO_ACTIVE_HIGH>;
+            wake-gpios = <&tlmm 31 GPIO_ACTIVE_LOW>;
+
+            brcm,rf-config = [ b2 02 b8 0b d7 01 07 ];
+        };
+    };
