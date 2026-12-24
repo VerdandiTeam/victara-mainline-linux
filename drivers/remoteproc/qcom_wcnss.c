@@ -33,6 +33,7 @@
 
 #define WCNSS_CRASH_REASON_SMEM		422
 #define WCNSS_FIRMWARE_NAME		"wcnss.mdt"
+#define WCNSS_UNVOTE_DELAY_MS		10000
 #define WCNSS_PAS_ID			6
 #define WCNSS_SSCTL_ID			0x13
 
@@ -88,6 +89,8 @@ struct qcom_wcnss {
 	size_t num_pds;
 	struct regulator_bulk_data *vregs;
 	size_t num_vregs;
+
+	struct delayed_work unvote_work;
 
 	struct completion start_done;
 	struct completion stop_done;
@@ -225,6 +228,30 @@ static void wcnss_configure_iris(struct qcom_wcnss *wcnss)
 	msleep(20);
 }
 
+static void wcnss_release_votes(struct qcom_wcnss *wcnss)
+{
+	int i;
+
+	mutex_lock(&wcnss->iris_lock);
+
+	qcom_iris_disable(wcnss->iris);
+	regulator_bulk_disable(wcnss->num_vregs, wcnss->vregs);
+
+	for (i = wcnss->num_pds - 1; i >= 0; i--) {
+		pm_runtime_put(wcnss->pds[i]);
+		dev_pm_genpd_set_performance_state(wcnss->pds[i], 0);
+	}
+
+	mutex_unlock(&wcnss->iris_lock);
+}
+
+static void wcnss_unvote_work(struct work_struct *work)
+{
+	struct qcom_wcnss *wcnss = container_of(to_delayed_work(work), struct qcom_wcnss, unvote_work);
+
+	wcnss_release_votes(wcnss);
+}
+
 static int wcnss_start(struct rproc *rproc)
 {
 	struct qcom_wcnss *wcnss = rproc->priv;
@@ -274,7 +301,10 @@ static int wcnss_start(struct rproc *rproc)
 		goto disable_iris;
 	}
 
-	ret = 0;
+	schedule_delayed_work(&wcnss->unvote_work, msecs_to_jiffies(WCNSS_UNVOTE_DELAY_MS));
+	mutex_unlock(&wcnss->iris_lock);
+
+	return 0;
 
 disable_iris:
 	qcom_iris_disable(wcnss->iris);
@@ -314,6 +344,9 @@ static int wcnss_stop(struct rproc *rproc)
 	ret = qcom_pas_shutdown(WCNSS_PAS_ID);
 	if (ret)
 		dev_err(wcnss->dev, "failed to shutdown: %d\n", ret);
+
+	if (cancel_delayed_work_sync(&wcnss->unvote_work))
+		wcnss_release_votes(wcnss);
 
 	return ret;
 }
@@ -379,7 +412,7 @@ static irqreturn_t wcnss_handover_interrupt(int irq, void *dev)
 	 * interrupt comes way before the other side seems to be done.
 	 *
 	 * So we're currently relying on the ready interrupt firing later then
-	 * this and we just disable the resources at the end of wcnss_start().
+	 * this and we release the resources WCNSS_UNVOTE_DELAY_MS after it.
 	 */
 
 	return IRQ_HANDLED;
@@ -585,6 +618,8 @@ static int wcnss_probe(struct platform_device *pdev)
 	init_completion(&wcnss->start_done);
 	init_completion(&wcnss->stop_done);
 
+	INIT_DELAYED_WORK(&wcnss->unvote_work, wcnss_unvote_work);
+
 	mutex_init(&wcnss->iris_lock);
 
 	mmio = devm_platform_ioremap_resource_byname(pdev, "pmu");
@@ -675,9 +710,9 @@ static void wcnss_remove(struct platform_device *pdev)
 {
 	struct qcom_wcnss *wcnss = platform_get_drvdata(pdev);
 
-	qcom_iris_remove(wcnss->iris);
-
 	rproc_del(wcnss->rproc);
+
+	qcom_iris_remove(wcnss->iris);
 
 	qcom_remove_sysmon_subdev(wcnss->sysmon);
 	qcom_remove_smd_subdev(wcnss->rproc, &wcnss->smd_subdev);
