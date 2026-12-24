@@ -24,6 +24,10 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/v4l2-ioctl.h>
 
+#ifdef CONFIG_ARM_DMA_USE_IOMMU
+#include <asm/dma-iommu.h>
+#endif
+
 #include "core.h"
 #include "firmware.h"
 #include "pm_helpers.h"
@@ -377,6 +381,32 @@ static int venus_add_dynamic_nodes(struct venus_core *core)
 static void venus_remove_dynamic_nodes(struct venus_core *core) {}
 #endif
 
+#ifdef CONFIG_ARM_DMA_USE_IOMMU
+static int venus_setup_iova(struct venus_core *core)
+{
+	struct dma_iommu_mapping *mapping, *old = to_dma_iommu_mapping(core->dev);
+	const struct venus_resources *res = core->res;
+	dma_addr_t start = max_t(u32, res->cp_size, VENUS_NP_RESERVE_IOVA_SIZE);
+	int ret;
+
+	mapping = arm_iommu_create_mapping(core->dev, start, res->dma_mask + 1 - start);
+	if (IS_ERR(mapping))
+		return PTR_ERR(mapping);
+
+	if (old) {
+		arm_iommu_detach_device(core->dev);
+		arm_iommu_release_mapping(old);
+	}
+
+	ret = arm_iommu_attach_device(core->dev, mapping);
+	if (ret)
+		arm_iommu_release_mapping(mapping);
+
+	return ret;
+}
+
+static void venus_unreserve_iova_region(struct device *dev, struct dma_iova_state *state) {}
+#else
 static void venus_unreserve_iova_region(struct device *dev, struct dma_iova_state *state)
 {
 	unsigned int i;
@@ -428,10 +458,18 @@ err_free_iova:
 	return ret;
 }
 
+static int venus_setup_iova(struct venus_core *core)
+{
+	return venus_reserve_iova_region(core->dev, &core->iova_state, VENUS_NP_RESERVE_IOVA_START,
+					 VENUS_NP_RESERVE_IOVA_SIZE);
+}
+#endif
+
 static int venus_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct venus_core *core;
+	struct resource *res;
 	int ret;
 
 	core = devm_kzalloc_obj(dev, *core);
@@ -440,15 +478,21 @@ static int venus_probe(struct platform_device *pdev)
 
 	core->dev = dev;
 
-	core->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(core->base))
-		return PTR_ERR(core->base);
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res)
+		return -EINVAL;
+
+	core->base = devm_ioremap(dev, res->start, resource_size(res));
+	if (!core->base)
+		return -ENOMEM;
 
 	core->video_path = devm_of_icc_get(dev, "video-mem");
 	if (IS_ERR(core->video_path))
 		return PTR_ERR(core->video_path);
 
 	core->cpucfg_path = devm_of_icc_get(dev, "cpu-cfg");
+	if (PTR_ERR_OR_ZERO(core->cpucfg_path) == -ENODATA)
+		core->cpucfg_path = NULL;
 	if (IS_ERR(core->cpucfg_path))
 		return PTR_ERR(core->cpucfg_path);
 
@@ -472,8 +516,7 @@ static int venus_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	ret = venus_reserve_iova_region(dev, &core->iova_state, VENUS_NP_RESERVE_IOVA_START,
-					VENUS_NP_RESERVE_IOVA_SIZE);
+	ret = venus_setup_iova(core);
 	if (ret)
 		goto err_core_put;
 
@@ -814,8 +857,8 @@ static const struct venus_resources msm8974_res = {
 	.freq_tbl_size = ARRAY_SIZE(msm8974_freq_table),
 	.reg_tbl = msm8974_reg_preset,
 	.reg_tbl_size = ARRAY_SIZE(msm8974_reg_preset),
-	.clks = { "core", "iface", "bus", },
-	.clks_num = 3,
+	.clks = { "core", "iface", "bus", "mem", },
+	.clks_num = 4,
 	.max_load = 1281600,
 	.hfi_version = HFI_VERSION_1XX,
 	.vmem_id = VIDC_RESOURCE_NONE,
