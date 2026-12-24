@@ -49,6 +49,16 @@ config NFC_PORT100
 
 	  If unsure, say N.
 
+config NFC_BCM2079X
+	tristate "Broadcom BCM2079x NFC controller support"
+	depends on NFC_NCI && I2C
+	help
+	  This adds support for Broadcom BCM2079x NFC controllers connected
+	  over I2C, such as the BCM20795 in the Motorola Moto X (2014).
+
+	  To compile this driver as a module, choose M here. The module will
+	  be called bcm2079x.
+
 config NFC_VIRTUAL_NCI
 	tristate "NCI device simulator driver"
 	depends on NFC_NCI
