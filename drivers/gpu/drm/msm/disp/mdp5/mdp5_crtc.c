@@ -857,7 +857,8 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
 	 * in command mode.
 	 */
 	if (mdp5_cstate->cmd_mode) {
-		mdp5_crtc_wait_for_pp_done(crtc);
+		if (mdp5_crtc->enabled)
+			mdp5_crtc_wait_for_pp_done(crtc);
 		request_pp_done_pending(crtc);
 	}
 
