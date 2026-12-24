@@ -8,6 +8,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
@@ -20,6 +21,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/workqueue.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -33,7 +35,9 @@
 
 #define WCD9320_RX_START		16
 #define WCD9320_RX_MAX			13
+#define WCD9320_TX_PORT			6
 #define WCD9320_NUM_INTERPOLATORS	7
+#define WCD9320_NUM_DECIMATORS		10
 #define WCD9320_SLIM_NUM_PORT_REG	3
 
 #define WCD9320_SLIM_RX_CH(p)		{ .port = (p) + WCD9320_RX_START, .shift = (p) }
@@ -42,6 +46,8 @@
 #define WCD9320_SLIM_WATER_MARK_VAL	((WCD9320_SLIM_WATER_MARK_12BYTES << 1) | WCD9320_SLIM_PORT_ENABLE)
 #define WCD9320_SLIM_IRQ_OVERFLOW	BIT(0)
 #define WCD9320_SLIM_IRQ_UNDERFLOW	BIT(1)
+#define WCD9320_SLIM_IRQ_PORT_CLOSED	BIT(2)
+#define WCD9320_SLIM_CLOSE_TIMEOUT_MS	1000
 
 #define WCD9320_IRQ_SLIMBUS		0
 
@@ -50,6 +56,18 @@
 #define WCD9320_CHIP_ID_MINOR_V2	0x01
 
 #define WCD9320_HPH_PA_SETTLE_US	13000
+#define WCD9320_LDO_H_SETTLE_US		1000
+#define WCD9320_MICBIAS_SETTLE_US	20000
+#define WCD9320_TX_HPF_SETTLE_MS	300
+
+#define WCD9320_TX_MUTE			BIT(0)
+#define WCD9320_TX_HPF_BYPASS		BIT(3)
+#define WCD9320_TX_HPF_CUTOFF_MASK	0x30
+#define WCD9320_TX_HPF_CUTOFF_4HZ	0x00
+#define WCD9320_TX_HPF_CUTOFF_150HZ	0x20
+#define WCD9320_SB_TX_MUX_MASK		0x1f
+#define WCD9320_SB_TX_MUX_DEC1		0x08
+
 #define WCD9320_BUCK_SETTLE_US		50
 #define WCD9320_NCP_SETTLE_US		50
 #define WCD9320_BUCK_VREF_0P494V	0x3f
@@ -62,6 +80,7 @@ enum {
 	AIF1_PB = 0,
 	AIF2_PB,
 	AIF3_PB,
+	AIF1_CAP,
 	NUM_CODEC_DAIS,
 };
 
@@ -76,6 +95,15 @@ struct wcd9320_slim_dai {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
+	struct completion closed;
+};
+
+struct wcd9320_codec;
+
+struct wcd9320_tx_hpf {
+	struct delayed_work work;
+	struct wcd9320_codec *wcd;
+	unsigned int decimator;
 };
 
 struct wcd9320_codec {
@@ -90,6 +118,8 @@ struct wcd9320_codec {
 	struct regmap_irq_chip_data *irq_data;
 
 	struct wcd9320_slim_ch rx_chs[WCD9320_RX_MAX];
+	struct wcd9320_slim_ch tx_ch;
+	struct wcd9320_tx_hpf tx_hpf[WCD9320_NUM_DECIMATORS];
 	unsigned int rx_port_value[WCD9320_RX_MAX];
 	struct wcd9320_slim_dai dai[NUM_CODEC_DAIS];
 
@@ -239,6 +269,16 @@ static const struct wcd9320_reg_mask_val wcd9320_reg_defaults[] = {
 	{ WCD9320_BIAS_CURR_CTL_2, 0xff, 0x04 },
 	{ WCD9320_CDC_CONN_MAD, 0x0f, 0x08 },
 	{ WCD9320_HDRIVE_OVERRIDE, 0x07, 0x01 },
+
+	{ WCD9320_CDC_CONN_TX_SB_B7_CTL, 0x60, 0x40 },
+	{ WCD9320_LDO_H_MODE_1, 0x0c, 0x00 },
+	{ WCD9320_MICB_CFILT_1_VAL, 0xfc, 0xa0 },
+	{ WCD9320_MICB_CFILT_2_VAL, 0xfc, 0xa0 },
+	{ WCD9320_MICB_CFILT_3_VAL, 0xfc, 0xa0 },
+	{ WCD9320_MICB_1_CTL, 0x7e, 0x16 },
+	{ WCD9320_MICB_2_CTL, 0x7e, 0x36 },
+	{ WCD9320_MICB_3_CTL, 0x7e, 0x40 },
+	{ WCD9320_MICB_4_CTL, 0x7e, 0x56 },
 };
 
 static const struct wcd9320_reg_mask_val wcd9320_clsh_hph_params[] = {
@@ -284,6 +324,7 @@ static const u16 wcd9320_rx_digital_gain_reg[WCD9320_NUM_INTERPOLATORS] = {
 
 static const DECLARE_TLV_DB_SCALE(digital_gain, -8400, 100, 0);
 static const DECLARE_TLV_DB_SCALE(line_gain, 0, 7, 1);
+static const DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1);
 
 static const char * const rx_mix1_text[] = {
 	"ZERO", "SRC1", "SRC2", "IIR1", "IIR2", "RX1", "RX2", "RX3", "RX4", "RX5", "RX6", "RX7",
@@ -297,6 +338,21 @@ static const char * const class_h_dsm_text[] = {
 	"ZERO", "DSM_HPHL_RX1", "DSM_SPKR_RX7",
 };
 
+static const char * const slim_tx7_mux_text[] = {
+	"ZERO", "DEC3", "DEC4", "DEC5", "DEC6",
+};
+
+static const unsigned int slim_tx7_mux_values[] = {
+	0x00, 0x0a, 0x0b, 0x0c, 0x0d,
+};
+
+static const char * const dec3_mux_text[] = { "ZERO", "ADC4" };
+static const char * const dec4_mux_text[] = { "ZERO", "ADC3" };
+static const char * const dec5_mux_text[] = { "ZERO", "ADC2" };
+static const char * const dec6_mux_text[] = { "ZERO", "ADC1" };
+
+static const unsigned int dec_mux_values[] = { 0, 2 };
+
 static SOC_ENUM_SINGLE_DECL(rx1_mix1_inp1_enum, WCD9320_CDC_CONN_RX1_B1_CTL, 0, rx_mix1_text);
 static SOC_ENUM_SINGLE_DECL(rx1_mix1_inp2_enum, WCD9320_CDC_CONN_RX1_B1_CTL, 4, rx_mix1_text);
 static SOC_ENUM_SINGLE_DECL(rx1_mix1_inp3_enum, WCD9320_CDC_CONN_RX1_B2_CTL, 0, rx_mix1_text);
@@ -304,6 +360,12 @@ static SOC_ENUM_SINGLE_DECL(rx2_mix1_inp1_enum, WCD9320_CDC_CONN_RX2_B1_CTL, 0, 
 static SOC_ENUM_SINGLE_DECL(rx2_mix1_inp2_enum, WCD9320_CDC_CONN_RX2_B1_CTL, 4, rx_mix1_text);
 static SOC_ENUM_SINGLE_DECL(class_h_dsm_enum, WCD9320_CDC_CONN_CLSH_CTL, 4, class_h_dsm_text);
 static SOC_ENUM_SINGLE_EXT_DECL(slim_rx_mux_enum, slim_rx_mux_text);
+static SOC_VALUE_ENUM_SINGLE_DECL(slim_tx7_mux_enum, WCD9320_CDC_CONN_TX_SB_B7_CTL, 0, WCD9320_SB_TX_MUX_MASK,
+				  slim_tx7_mux_text, slim_tx7_mux_values);
+static SOC_VALUE_ENUM_SINGLE_DECL(dec3_mux_enum, WCD9320_CDC_CONN_TX_B1_CTL, 4, 0x3, dec3_mux_text, dec_mux_values);
+static SOC_VALUE_ENUM_SINGLE_DECL(dec4_mux_enum, WCD9320_CDC_CONN_TX_B1_CTL, 6, 0x3, dec4_mux_text, dec_mux_values);
+static SOC_VALUE_ENUM_SINGLE_DECL(dec5_mux_enum, WCD9320_CDC_CONN_TX_B2_CTL, 0, 0x3, dec5_mux_text, dec_mux_values);
+static SOC_VALUE_ENUM_SINGLE_DECL(dec6_mux_enum, WCD9320_CDC_CONN_TX_B2_CTL, 2, 0x3, dec6_mux_text, dec_mux_values);
 
 static const struct snd_kcontrol_new rx1_mix1_inp1_mux = SOC_DAPM_ENUM("RX1 MIX1 INP1 Mux", rx1_mix1_inp1_enum);
 static const struct snd_kcontrol_new rx1_mix1_inp2_mux = SOC_DAPM_ENUM("RX1 MIX1 INP2 Mux", rx1_mix1_inp2_enum);
@@ -311,6 +373,11 @@ static const struct snd_kcontrol_new rx1_mix1_inp3_mux = SOC_DAPM_ENUM("RX1 MIX1
 static const struct snd_kcontrol_new rx2_mix1_inp1_mux = SOC_DAPM_ENUM("RX2 MIX1 INP1 Mux", rx2_mix1_inp1_enum);
 static const struct snd_kcontrol_new rx2_mix1_inp2_mux = SOC_DAPM_ENUM("RX2 MIX1 INP2 Mux", rx2_mix1_inp2_enum);
 static const struct snd_kcontrol_new class_h_dsm_mux = SOC_DAPM_ENUM("CLASS_H_DSM MUX Mux", class_h_dsm_enum);
+static const struct snd_kcontrol_new slim_tx7_mux = SOC_DAPM_ENUM("SLIM TX7 MUX Mux", slim_tx7_mux_enum);
+static const struct snd_kcontrol_new dec3_mux = SOC_DAPM_ENUM("DEC3 MUX Mux", dec3_mux_enum);
+static const struct snd_kcontrol_new dec4_mux = SOC_DAPM_ENUM("DEC4 MUX Mux", dec4_mux_enum);
+static const struct snd_kcontrol_new dec5_mux = SOC_DAPM_ENUM("DEC5 MUX Mux", dec5_mux_enum);
+static const struct snd_kcontrol_new dec6_mux = SOC_DAPM_ENUM("DEC6 MUX Mux", dec6_mux_enum);
 
 static const struct snd_kcontrol_new hphl_switch[] = {
 	SOC_DAPM_SINGLE("Switch", WCD9320_RX_HPH_L_DAC_CTL, 6, 1, 0),
@@ -361,6 +428,14 @@ static const struct snd_kcontrol_new wcd9320_snd_controls[] = {
 	SOC_SINGLE_S8_TLV("RX2 Digital Volume", WCD9320_CDC_RX2_VOL_CTL_B2_CTL, -84, 40, digital_gain),
 	SOC_SINGLE_TLV("HPHL Volume", WCD9320_RX_HPH_L_GAIN, 0, 20, 1, line_gain),
 	SOC_SINGLE_TLV("HPHR Volume", WCD9320_RX_HPH_R_GAIN, 0, 20, 1, line_gain),
+	SOC_SINGLE_TLV("ADC1 Volume", WCD9320_CDC_TX_1_GAIN, 2, 19, 0, analog_gain),
+	SOC_SINGLE_TLV("ADC2 Volume", WCD9320_CDC_TX_2_GAIN, 2, 19, 0, analog_gain),
+	SOC_SINGLE_TLV("ADC3 Volume", WCD9320_CDC_TX_3_GAIN, 2, 19, 0, analog_gain),
+	SOC_SINGLE_TLV("ADC4 Volume", WCD9320_CDC_TX_4_GAIN, 2, 19, 0, analog_gain),
+	SOC_SINGLE_S8_TLV("DEC3 Volume", WCD9320_CDC_TX_VOL_CTL_GAIN(2), -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC4 Volume", WCD9320_CDC_TX_VOL_CTL_GAIN(3), -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC5 Volume", WCD9320_CDC_TX_VOL_CTL_GAIN(4), -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC6 Volume", WCD9320_CDC_TX_VOL_CTL_GAIN(5), -84, 40, digital_gain),
 };
 
 static void wcd9320_update_bits_table(struct snd_soc_component *comp, const struct wcd9320_reg_mask_val *table,
@@ -517,17 +592,35 @@ static int wcd9320_codec_enable_slim(struct snd_soc_dapm_widget *w, struct snd_k
 	unsigned int reg, val;
 	int port;
 
-	if (event != SND_SOC_DAPM_POST_PMU)
+	if (event == SND_SOC_DAPM_WILL_PMD) {
+		reinit_completion(&dai->closed);
+		slim_stream_disable(dai->sruntime);
+		slim_stream_unprepare(dai->sruntime);
+
+		if (!wait_for_completion_timeout(&dai->closed, msecs_to_jiffies(WCD9320_SLIM_CLOSE_TIMEOUT_MS)))
+			dev_err(wcd->dev, "timed out waiting for the TX port to close\n");
+
 		return 0;
+	}
 
 	list_for_each_entry(ch, &dai->slim_ch_list, list) {
-		port = ch->port - WCD9320_RX_START;
-		reg = WCD9320_SLIM_PGD_PORT_INT_EN0 + port / 8;
+		if (ch->port >= WCD9320_RX_START) {
+			port = ch->port - WCD9320_RX_START;
+			reg = WCD9320_SLIM_PGD_PORT_INT_EN0 + port / 8;
+		} else {
+			port = ch->port;
+			reg = WCD9320_SLIM_PGD_PORT_INT_TX_EN0 + port / 8;
+		}
 
 		regmap_read(wcd->if_regmap, reg, &val);
 
 		if (!(val & BIT(port % 8)))
 			regmap_write(wcd->if_regmap, reg, val | BIT(port % 8));
+	}
+
+	if (w->shift == AIF1_CAP) {
+		slim_stream_prepare(dai->sruntime, &dai->sconfig);
+		slim_stream_enable(dai->sruntime);
 	}
 
 	return 0;
@@ -628,6 +721,94 @@ static int wcd9320_hph_pa_event(struct snd_soc_dapm_widget *w, struct snd_kcontr
 	return 0;
 }
 
+static int wcd9320_codec_enable_ldo_h(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc, int event)
+{
+	usleep_range(WCD9320_LDO_H_SETTLE_US, WCD9320_LDO_H_SETTLE_US + 100);
+
+	return 0;
+}
+
+static int wcd9320_codec_enable_micbias(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc, int event)
+{
+	usleep_range(WCD9320_MICBIAS_SETTLE_US, WCD9320_MICBIAS_SETTLE_US + 1000);
+
+	return 0;
+}
+
+static int wcd9320_codec_enable_adc(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	u16 reg;
+	u8 init;
+
+	switch (w->reg) {
+	case WCD9320_CDC_TX_1_GAIN:
+		reg = WCD9320_TX_1_2_TEST_CTL;
+		init = BIT(7);
+		break;
+	case WCD9320_CDC_TX_2_GAIN:
+		reg = WCD9320_TX_1_2_TEST_CTL;
+		init = BIT(6);
+		break;
+	case WCD9320_CDC_TX_3_GAIN:
+		reg = WCD9320_TX_3_4_TEST_CTL;
+		init = BIT(7);
+		break;
+	case WCD9320_CDC_TX_4_GAIN:
+		reg = WCD9320_TX_3_4_TEST_CTL;
+		init = BIT(6);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	snd_soc_component_update_bits(comp, reg, init, event == SND_SOC_DAPM_PRE_PMU ? init : 0);
+
+	return 0;
+}
+
+static void wcd9320_tx_hpf_work(struct work_struct *work)
+{
+	struct wcd9320_tx_hpf *hpf = container_of(to_delayed_work(work), struct wcd9320_tx_hpf, work);
+
+	regmap_update_bits(hpf->wcd->regmap, WCD9320_CDC_TX_MUX_CTL(hpf->decimator), WCD9320_TX_HPF_CUTOFF_MASK,
+			   WCD9320_TX_HPF_CUTOFF_4HZ);
+}
+
+static int wcd9320_codec_enable_dec(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320_codec *wcd = snd_soc_component_get_drvdata(comp);
+	u16 gain_reg = WCD9320_CDC_TX_VOL_CTL_GAIN(w->shift);
+	u16 cfg_reg = WCD9320_CDC_TX_VOL_CTL_CFG(w->shift);
+	u16 mux_reg = WCD9320_CDC_TX_MUX_CTL(w->shift);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		snd_soc_component_update_bits(comp, cfg_reg, WCD9320_TX_MUTE, WCD9320_TX_MUTE);
+		snd_soc_component_update_bits(comp, WCD9320_CDC_CLK_TX_RESET_B1_CTL, BIT(w->shift), BIT(w->shift));
+		snd_soc_component_update_bits(comp, WCD9320_CDC_CLK_TX_RESET_B1_CTL, BIT(w->shift), 0x00);
+		snd_soc_component_update_bits(comp, mux_reg, WCD9320_TX_HPF_CUTOFF_MASK, WCD9320_TX_HPF_CUTOFF_150HZ);
+		snd_soc_component_update_bits(comp, mux_reg, WCD9320_TX_HPF_BYPASS, 0x00);
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		snd_soc_component_update_bits(comp, cfg_reg, WCD9320_TX_MUTE, 0x00);
+		schedule_delayed_work(&wcd->tx_hpf[w->shift].work, msecs_to_jiffies(WCD9320_TX_HPF_SETTLE_MS));
+		snd_soc_component_write(comp, gain_reg, snd_soc_component_read(comp, gain_reg));
+		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		snd_soc_component_update_bits(comp, cfg_reg, WCD9320_TX_MUTE, WCD9320_TX_MUTE);
+		cancel_delayed_work_sync(&wcd->tx_hpf[w->shift].work);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		snd_soc_component_update_bits(comp, mux_reg, WCD9320_TX_HPF_BYPASS, WCD9320_TX_HPF_BYPASS);
+		snd_soc_component_update_bits(comp, mux_reg, WCD9320_TX_HPF_CUTOFF_MASK, WCD9320_TX_HPF_CUTOFF_4HZ);
+		break;
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN_E("AIF1 PB", "AIF1 Playback", 0, SND_SOC_NOPM, AIF1_PB, 0,
 			      wcd9320_codec_enable_slim, SND_SOC_DAPM_POST_PMU),
@@ -678,6 +859,49 @@ static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 			    wcd9320_codec_enable_rx_bias, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0,
 			    wcd9320_codec_enable_mclk, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+
+	SND_SOC_DAPM_SUPPLY_S("CDC_CONN", 1, WCD9320_CDC_CLK_OTHR_CTL, 2, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("ADC_CLK", 1, WCD9320_CDC_CLK_OTHR_CTL, 1, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("LDO_H", 1, WCD9320_LDO_H_MODE_1, 7, 0,
+			      wcd9320_codec_enable_ldo_h, SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_SUPPLY_S("CFILT1", 2, WCD9320_MICB_CFILT_1_CTL, 7, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("CFILT2", 2, WCD9320_MICB_CFILT_2_CTL, 7, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("CFILT3", 2, WCD9320_MICB_CFILT_3_CTL, 7, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS1", 3, WCD9320_MICB_1_CTL, 7, 0,
+			      wcd9320_codec_enable_micbias, SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS2", 3, WCD9320_MICB_2_CTL, 7, 0,
+			      wcd9320_codec_enable_micbias, SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS3", 3, WCD9320_MICB_3_CTL, 7, 0,
+			      wcd9320_codec_enable_micbias, SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS4", 3, WCD9320_MICB_4_CTL, 7, 0,
+			      wcd9320_codec_enable_micbias, SND_SOC_DAPM_POST_PMU),
+
+	SND_SOC_DAPM_INPUT("AMIC1"),
+	SND_SOC_DAPM_INPUT("AMIC2"),
+	SND_SOC_DAPM_INPUT("AMIC3"),
+	SND_SOC_DAPM_INPUT("AMIC4"),
+
+	SND_SOC_DAPM_ADC_E("ADC1", NULL, WCD9320_CDC_TX_1_GAIN, 7, 0,
+			   wcd9320_codec_enable_adc, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_ADC_E("ADC2", NULL, WCD9320_CDC_TX_2_GAIN, 7, 0,
+			   wcd9320_codec_enable_adc, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_ADC_E("ADC3", NULL, WCD9320_CDC_TX_3_GAIN, 7, 0,
+			   wcd9320_codec_enable_adc, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_ADC_E("ADC4", NULL, WCD9320_CDC_TX_4_GAIN, 7, 0,
+			   wcd9320_codec_enable_adc, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+
+	SND_SOC_DAPM_MUX_E("DEC3 MUX", WCD9320_CDC_CLK_TX_CLK_EN_B1_CTL, 2, 0, &dec3_mux, wcd9320_codec_enable_dec,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX_E("DEC4 MUX", WCD9320_CDC_CLK_TX_CLK_EN_B1_CTL, 3, 0, &dec4_mux, wcd9320_codec_enable_dec,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX_E("DEC5 MUX", WCD9320_CDC_CLK_TX_CLK_EN_B1_CTL, 4, 0, &dec5_mux, wcd9320_codec_enable_dec,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX_E("DEC6 MUX", WCD9320_CDC_CLK_TX_CLK_EN_B1_CTL, 5, 0, &dec6_mux, wcd9320_codec_enable_dec,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+
+	SND_SOC_DAPM_MUX("SLIM TX7 MUX", SND_SOC_NOPM, 0, 0, &slim_tx7_mux),
+	SND_SOC_DAPM_AIF_OUT_E("AIF1 CAP", "AIF1 Capture", 0, SND_SOC_NOPM, AIF1_CAP, 0,
+			       wcd9320_codec_enable_slim, SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_WILL_PMD),
 };
 
 static const struct snd_soc_dapm_route wcd9320_audio_map[] = {
@@ -725,6 +949,43 @@ static const struct snd_soc_dapm_route wcd9320_audio_map[] = {
 	{ "HPHR PA", NULL, "HPHR DAC" },
 	{ "HPHL", NULL, "HPHL PA" },
 	{ "HPHR", NULL, "HPHR PA" },
+
+	{ "LDO_H", NULL, "MCLK" },
+	{ "CDC_CONN", NULL, "MCLK" },
+	{ "ADC_CLK", NULL, "MCLK" },
+	{ "CFILT1", NULL, "LDO_H" },
+	{ "CFILT2", NULL, "LDO_H" },
+	{ "CFILT3", NULL, "LDO_H" },
+	{ "MIC BIAS1", NULL, "CFILT1" },
+	{ "MIC BIAS2", NULL, "CFILT2" },
+	{ "MIC BIAS3", NULL, "CFILT3" },
+	{ "MIC BIAS4", NULL, "CFILT3" },
+
+	{ "ADC1", NULL, "AMIC1" },
+	{ "ADC1", NULL, "ADC_CLK" },
+	{ "DEC6 MUX", "ADC1", "ADC1" },
+	{ "DEC6 MUX", NULL, "CDC_CONN" },
+	{ "SLIM TX7 MUX", "DEC6", "DEC6 MUX" },
+
+	{ "ADC2", NULL, "AMIC2" },
+	{ "ADC2", NULL, "ADC_CLK" },
+	{ "DEC5 MUX", "ADC2", "ADC2" },
+	{ "DEC5 MUX", NULL, "CDC_CONN" },
+	{ "SLIM TX7 MUX", "DEC5", "DEC5 MUX" },
+
+	{ "ADC3", NULL, "AMIC3" },
+	{ "ADC3", NULL, "ADC_CLK" },
+	{ "DEC4 MUX", "ADC3", "ADC3" },
+	{ "DEC4 MUX", NULL, "CDC_CONN" },
+	{ "SLIM TX7 MUX", "DEC4", "DEC4 MUX" },
+
+	{ "ADC4", NULL, "AMIC4" },
+	{ "ADC4", NULL, "ADC_CLK" },
+	{ "DEC3 MUX", "ADC4", "ADC4" },
+	{ "DEC3 MUX", NULL, "CDC_CONN" },
+	{ "SLIM TX7 MUX", "DEC3", "DEC3 MUX" },
+
+	{ "AIF1 CAP", NULL, "SLIM TX7 MUX" },
 };
 
 static int wcd9320_set_interpolator_rate(struct snd_soc_dai *dai, u8 rate_val)
@@ -755,6 +1016,15 @@ static int wcd9320_set_interpolator_rate(struct snd_soc_dai *dai, u8 rate_val)
 	return 0;
 }
 
+static void wcd9320_set_decimator_rate(struct snd_soc_component *comp, u8 rate_val)
+{
+	unsigned int mux = snd_soc_component_read(comp, WCD9320_CDC_CONN_TX_SB_B7_CTL) & WCD9320_SB_TX_MUX_MASK;
+
+	if (mux >= WCD9320_SB_TX_MUX_DEC1 && mux < WCD9320_SB_TX_MUX_DEC1 + WCD9320_NUM_DECIMATORS)
+		snd_soc_component_update_bits(comp, WCD9320_CDC_TX_CLK_FS_CTL(mux - WCD9320_SB_TX_MUX_DEC1), 0x07,
+					      rate_val);
+}
+
 static void wcd9320_set_rx_port_format(struct snd_soc_dai *dai, int width)
 {
 	struct snd_soc_component *comp = dai->component;
@@ -775,15 +1045,17 @@ static void wcd9320_set_rx_port_format(struct snd_soc_dai *dai, int width)
 	}
 }
 
-static int wcd9320_slim_set_hw_params(struct wcd9320_codec *wcd, struct wcd9320_slim_dai *dai_data)
+static int wcd9320_slim_set_hw_params(struct wcd9320_codec *wcd, struct wcd9320_slim_dai *dai_data,
+				       int direction)
 {
 	struct slim_stream_config *cfg = &dai_data->sconfig;
 	struct wcd9320_slim_ch *ch;
+	unsigned int multi_chnl_reg, cfg_reg;
 	u16 payload = 0;
 	int ret, i;
 
 	cfg->ch_count = 0;
-	cfg->direction = SNDRV_PCM_STREAM_PLAYBACK;
+	cfg->direction = direction;
 	cfg->port_mask = 0;
 
 	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
@@ -801,11 +1073,23 @@ static int wcd9320_slim_set_hw_params(struct wcd9320_codec *wcd, struct wcd9320_
 	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
 		cfg->chs[i++] = ch->ch_num;
 
-		ret = regmap_write(wcd->if_regmap, WCD9320_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port), payload);
+		if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
+			multi_chnl_reg = WCD9320_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port);
+			cfg_reg = WCD9320_SLIM_PGD_RX_PORT_CFG(ch->port);
+		} else {
+			multi_chnl_reg = WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port);
+			cfg_reg = WCD9320_SLIM_PGD_TX_PORT_CFG(ch->port);
+
+			ret = regmap_write(wcd->if_regmap, WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_1(ch->port), payload >> 8);
+			if (ret)
+				return ret;
+		}
+
+		ret = regmap_write(wcd->if_regmap, multi_chnl_reg, payload & 0xff);
 		if (ret)
 			return ret;
 
-		ret = regmap_write(wcd->if_regmap, WCD9320_SLIM_PGD_RX_PORT_CFG(ch->port), WCD9320_SLIM_WATER_MARK_VAL);
+		ret = regmap_write(wcd->if_regmap, cfg_reg, WCD9320_SLIM_WATER_MARK_VAL);
 		if (ret)
 			return ret;
 	}
@@ -863,16 +1147,20 @@ static int wcd9320_hw_params(struct snd_pcm_substream *substream, struct snd_pcm
 		return -EINVAL;
 	}
 
-	ret = wcd9320_set_interpolator_rate(dai, rate_val);
-	if (ret)
-		return ret;
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		ret = wcd9320_set_interpolator_rate(dai, rate_val);
+		if (ret)
+			return ret;
 
-	wcd9320_set_rx_port_format(dai, params_width(params));
+		wcd9320_set_rx_port_format(dai, params_width(params));
+	} else {
+		wcd9320_set_decimator_rate(dai->component, rate_val >> 5);
+	}
 
 	dai_data->sconfig.bps = params_width(params);
 	dai_data->sconfig.rate = params_rate(params);
 
-	ret = wcd9320_slim_set_hw_params(wcd, dai_data);
+	ret = wcd9320_slim_set_hw_params(wcd, dai_data, substream->stream);
 	if (ret)
 		dev_err(wcd->dev, "failed to set SLIMbus hw params: %d\n", ret);
 
@@ -883,6 +1171,9 @@ static int wcd9320_trigger(struct snd_pcm_substream *substream, int cmd, struct 
 {
 	struct wcd9320_codec *wcd = snd_soc_component_get_drvdata(dai->component);
 	struct wcd9320_slim_dai *dai_data = &wcd->dai[dai->id];
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return 0;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -913,8 +1204,15 @@ static int wcd9320_set_channel_map(struct snd_soc_dai *dai, unsigned int tx_num,
 		return -EINVAL;
 	}
 
+	if (!tx_slot || tx_num <= WCD9320_TX_PORT) {
+		dev_err(wcd->dev, "invalid tx slots\n");
+		return -EINVAL;
+	}
+
 	for (i = 0; i < rx_num; i++)
 		wcd->rx_chs[i].ch_num = rx_slot[i];
+
+	wcd->tx_ch.ch_num = tx_slot[WCD9320_TX_PORT];
 
 	return 0;
 }
@@ -923,18 +1221,21 @@ static int wcd9320_get_channel_map(const struct snd_soc_dai *dai, unsigned int *
 				   unsigned int *rx_num, unsigned int *rx_slot)
 {
 	struct wcd9320_codec *wcd = snd_soc_component_get_drvdata(dai->component);
+	bool tx = dai->id == AIF1_CAP;
+	unsigned int *slot = tx ? tx_slot : rx_slot;
+	unsigned int *num = tx ? tx_num : rx_num;
 	struct wcd9320_slim_ch *ch;
 	int i = 0;
 
-	if (!rx_slot || !rx_num) {
-		dev_err(wcd->dev, "invalid rx slots\n");
+	if (!slot || !num) {
+		dev_err(wcd->dev, "invalid %s slots\n", tx ? "tx" : "rx");
 		return -EINVAL;
 	}
 
 	list_for_each_entry(ch, &wcd->dai[dai->id].slim_ch_list, list)
-		rx_slot[i++] = ch->ch_num;
+		slot[i++] = ch->ch_num;
 
-	*rx_num = i;
+	*num = i;
 
 	return 0;
 }
@@ -989,6 +1290,20 @@ static struct snd_soc_dai_driver wcd9320_slim_dais[] = {
 		},
 		.ops = &wcd9320_dai_ops,
 	},
+	{
+		.name = "wcd9320_tx1",
+		.id = AIF1_CAP,
+		.capture = {
+			.stream_name = "AIF1 Capture",
+			.rates = WCD9320_RATES_MASK,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.rate_min = 8000,
+			.rate_max = 192000,
+			.channels_min = 1,
+			.channels_max = 1,
+		},
+		.ops = &wcd9320_dai_ops,
+	},
 };
 
 static irqreturn_t wcd9320_slimbus_irq(int irq, void *data)
@@ -1022,6 +1337,10 @@ static irqreturn_t wcd9320_slimbus_irq(int irq, void *data)
 		}
 
 		regmap_write(wcd->if_regmap, WCD9320_SLIM_PGD_PORT_INT_CLR_RX_0 + j / 8, BIT(j % 8));
+
+		if (tx && port == WCD9320_TX_PORT && (val & WCD9320_SLIM_IRQ_PORT_CLOSED))
+			complete(&wcd->dai[AIF1_CAP].closed);
+
 		ret = IRQ_HANDLED;
 	}
 
@@ -1065,6 +1384,9 @@ static void wcd9320_codec_remove(struct snd_soc_component *comp)
 
 	for (i = 0; i < WCD9320_SLIM_NUM_PORT_REG; i++)
 		regmap_write(wcd->if_regmap, WCD9320_SLIM_PGD_PORT_INT_EN0 + i, 0x00);
+
+	for (i = 0; i < WCD9320_NUM_DECIMATORS; i++)
+		cancel_delayed_work_sync(&wcd->tx_hpf[i].work);
 
 	for (i = 0; i < NUM_CODEC_DAIS; i++) {
 		kfree(wcd->dai[i].sconfig.chs);
@@ -1270,11 +1592,23 @@ static int wcd9320_slim_status(struct slim_device *sdev, enum slim_device_status
 	if (ret)
 		return ret;
 
-	for (i = 0; i < NUM_CODEC_DAIS; i++)
+	for (i = 0; i < NUM_CODEC_DAIS; i++) {
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
+		init_completion(&wcd->dai[i].closed);
+	}
 
 	for (i = 0; i < WCD9320_RX_MAX; i++)
 		INIT_LIST_HEAD(&wcd->rx_chs[i].list);
+
+	wcd->tx_ch.port = WCD9320_TX_PORT;
+	wcd->tx_ch.shift = WCD9320_TX_PORT;
+	list_add_tail(&wcd->tx_ch.list, &wcd->dai[AIF1_CAP].slim_ch_list);
+
+	for (i = 0; i < WCD9320_NUM_DECIMATORS; i++) {
+		wcd->tx_hpf[i].wcd = wcd;
+		wcd->tx_hpf[i].decimator = i;
+		INIT_DELAYED_WORK(&wcd->tx_hpf[i].work, wcd9320_tx_hpf_work);
+	}
 
 	return devm_snd_soc_register_component(dev, &wcd9320_component_drv, wcd9320_slim_dais,
 					       ARRAY_SIZE(wcd9320_slim_dais));

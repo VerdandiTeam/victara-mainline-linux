@@ -30,7 +30,7 @@ static int msm8974_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd, struct sn
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	rate->min = rate->max = 48000;
-	channels->min = channels->max = 2;
+	channels->min = channels->max = rtd->dai_link->id == SLIMBUS_0_TX ? 1 : 2;
 	snd_mask_none(fmt);
 	snd_mask_set_format(fmt, rtd->dai_link->id == SLIMBUS_0_RX ? SNDRV_PCM_FORMAT_S24_LE : SNDRV_PCM_FORMAT_S16_LE);
 
@@ -169,6 +169,8 @@ static int msm8974_platform_probe(struct platform_device *pdev)
 
 		if (link->id == SLIMBUS_0_RX) {
 			link->init = msm8974_slim_init;
+			link->ops = &msm8974_slim_ops;
+		} else if (link->id == SLIMBUS_0_TX) {
 			link->ops = &msm8974_slim_ops;
 		} else {
 			link->ops = &msm8974_mi2s_ops;
