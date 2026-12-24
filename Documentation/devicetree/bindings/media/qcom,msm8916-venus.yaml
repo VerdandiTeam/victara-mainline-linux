@@ -26,13 +26,16 @@ properties:
     maxItems: 1
 
   clocks:
-    maxItems: 3
+    minItems: 3
+    maxItems: 4
 
   clock-names:
+    minItems: 3
     items:
       - const: core
       - const: iface
       - const: bus
+      - const: mem
 
   iommus:
     maxItems: 1
