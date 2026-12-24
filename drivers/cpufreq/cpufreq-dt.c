@@ -57,21 +57,23 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
 	return dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
 }
 
-struct set_target_args {
+struct set_target_work {
+	struct work_struct work;
 	struct cpufreq_policy *policy;
 	unsigned int index;
+	int ret;
 };
 
-static long set_target_fn(void *data)
+static void set_target_work_fn(struct work_struct *work)
 {
-	struct set_target_args *args = data;
+	struct set_target_work *target = container_of(work, struct set_target_work, work);
 
-	return set_target(args->policy, args->index);
+	target->ret = set_target(target->policy, target->index);
 }
 
 static int set_target_on_policy_cpu(struct cpufreq_policy *policy, unsigned int index)
 {
-	struct set_target_args args = { .policy = policy, .index = index };
+	struct set_target_work target = { .policy = policy, .index = index };
 	int ret;
 
 	migrate_disable();
@@ -82,7 +84,12 @@ static int set_target_on_policy_cpu(struct cpufreq_policy *policy, unsigned int 
 	}
 	migrate_enable();
 
-	return work_on_cpu(policy->cpu, set_target_fn, &args);
+	INIT_WORK_ONSTACK(&target.work, set_target_work_fn);
+	queue_work_on(policy->cpu, system_highpri_wq, &target.work);
+	flush_work(&target.work);
+	destroy_work_on_stack(&target.work);
+
+	return target.ret;
 }
 
 /*
