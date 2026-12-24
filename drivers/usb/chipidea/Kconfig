@@ -41,6 +41,7 @@ config USB_CHIPIDEA_PCI
 
 config USB_CHIPIDEA_MSM
 	tristate "Enable MSM hsusb glue driver" if EXPERT
+	depends on IIO
 	default USB_CHIPIDEA
 
 config USB_CHIPIDEA_NPCM

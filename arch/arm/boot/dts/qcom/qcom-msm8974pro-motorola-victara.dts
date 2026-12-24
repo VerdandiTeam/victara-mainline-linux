@@ -743,6 +743,10 @@
 };
 
 &pm8941_vadc {
+        channel@0 {
+                reg = <VADC_USBIN>;
+        };
+
         channel@30 {
                 qcom,hw-settle-time = <200>;
         };
@@ -757,6 +761,9 @@
         qcom,minimum-input-voltage = <4300000>;
         qcom,jeita-extended-temp-range;
         qcom,resume-soc = <99>;
+
+        io-channels = <&pm8941_vadc VADC_USBIN>;
+        io-channel-names = "usbin";
 
         status = "okay";
 };
@@ -870,6 +877,8 @@
         phy-select = <&tcsr 0xb000 0>;
         extcon = <&smbb>;
         vbus-supply = <&chg_otg>;
+        io-channels = <&pm8941_vadc VADC_USBIN>;
+        io-channel-names = "vbus";
 
         hnp-disable;
         srp-disable;

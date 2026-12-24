@@ -950,6 +950,9 @@ static int pm8941_bms_get_property(struct power_supply *psy, enum power_supply_p
 		val->intval = bms->status;
 		return 0;
 
+	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		return power_supply_get_property(bms->charger, psp, val);
+
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
@@ -1012,6 +1015,7 @@ static void pm8941_bms_external_power_changed(struct power_supply *psy)
 
 static const enum power_supply_property pm8941_bms_properties[] = {
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CAPACITY,

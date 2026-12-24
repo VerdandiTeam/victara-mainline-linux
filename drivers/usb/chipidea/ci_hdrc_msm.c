@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright (c) 2010, Code Aurora Forum. All rights reserved. */
 
+#include <linux/delay.h>
+#include <linux/iio/consumer.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/power_supply.h>
 #include <linux/usb/chipidea.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
@@ -13,6 +16,8 @@
 #include <linux/reset-controller.h>
 #include <linux/extcon.h>
 #include <linux/of.h>
+#include <linux/ulpi/driver.h>
+#include <linux/ulpi/regs.h>
 
 #include "ci.h"
 
@@ -33,6 +38,54 @@
 #define HS_PHY_DIG_CLAMP_N		BIT(16)
 #define HS_PHY_POR_ASSERT		BIT(0)
 
+#define ULPI_CHG_DET_CTRL		0x84
+#define CHG_DET_COMP_EN			BIT(0)
+#define CHG_DET_SRC_EN			BIT(1)
+#define CHG_DET_SRC_DM			BIT(3)
+#define CHG_DET_DCD_EN			BIT(4)
+#define CHG_DET_MASK			GENMASK(4, 0)
+
+#define ULPI_CHG_DET_STATUS		0x87
+#define CHG_DET_VOUT			BIT(0)
+#define CHG_DET_DCD			BIT(1)
+
+#define LINESTATE_MASK			GENMASK(1, 0)
+#define LINESTATE_DP			BIT(0)
+
+#define FUNC_CTRL_NONDRIVING		(ULPI_FUNC_CTRL_FULL_SPEED | ULPI_FUNC_CTRL_OPMODE_NONDRIVING | \
+					 ULPI_FUNC_CTRL_SUSPENDM)
+#define FUNC_CTRL_DP_PULLUP		(ULPI_FUNC_CTRL_FULL_SPEED | ULPI_FUNC_CTRL_OPMODE_NORMAL | \
+					 ULPI_FUNC_CTRL_TERMSELECT | ULPI_FUNC_CTRL_SUSPENDM)
+
+#define HVDCP_VBUS_MIN_UV		8000000
+#define HVDCP_VBUS_MAX_UV		10500000
+#define HVDCP_INPUT_LIMIT_UV		7000000
+
+enum ci_hdrc_msm_charger {
+	CHARGER_SDP,
+	CHARGER_CDP,
+	CHARGER_DCP,
+	CHARGER_HVDCP,
+};
+
+static const enum power_supply_usb_type ci_hdrc_msm_usb_types[] = {
+	[CHARGER_SDP] = POWER_SUPPLY_USB_TYPE_SDP,
+	[CHARGER_CDP] = POWER_SUPPLY_USB_TYPE_CDP,
+	[CHARGER_DCP] = POWER_SUPPLY_USB_TYPE_DCP,
+	[CHARGER_HVDCP] = POWER_SUPPLY_USB_TYPE_DCP,
+};
+
+static const char * const ci_hdrc_msm_charger_names[] = {
+	[CHARGER_SDP] = "SDP",
+	[CHARGER_CDP] = "CDP",
+	[CHARGER_DCP] = "DCP",
+	[CHARGER_HVDCP] = "HVDCP",
+};
+
+static bool hvdcp_9v = true;
+module_param(hvdcp_9v, bool, 0644);
+MODULE_PARM_DESC(hvdcp_9v, "Request 9V from Quick Charge 2.0 chargers");
+
 struct ci_hdrc_msm {
 	struct platform_device *ci;
 	struct clk *core_clk;
@@ -42,6 +95,8 @@ struct ci_hdrc_msm {
 	struct reset_controller_dev rcdev;
 	bool secondary_phy;
 	bool hsic;
+	bool hvdcp_active;
+	struct iio_channel *vbus;
 	void __iomem *base;
 };
 
@@ -75,6 +130,208 @@ ci_hdrc_msm_por_reset(struct reset_controller_dev *r, unsigned long id)
 static const struct reset_control_ops ci_hdrc_msm_reset_ops = {
 	.reset = ci_hdrc_msm_por_reset,
 };
+
+static bool ci_hdrc_msm_chg_vout(struct ulpi *ulpi)
+{
+	int status = ulpi_read(ulpi, ULPI_CHG_DET_STATUS);
+
+	return status >= 0 && (status & CHG_DET_VOUT);
+}
+
+static void ci_hdrc_msm_chg_source(struct ulpi *ulpi, u8 line)
+{
+	if (line)
+		ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), line);
+
+	ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), CHG_DET_SRC_EN);
+	ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), CHG_DET_COMP_EN);
+	msleep(50);
+}
+
+static void ci_hdrc_msm_chg_reset(struct ulpi *ulpi)
+{
+	ulpi_write(ulpi, ULPI_CLR(ULPI_CHG_DET_CTRL), CHG_DET_MASK);
+	ulpi_write(ulpi, ULPI_FUNC_CTRL, FUNC_CTRL_NONDRIVING);
+	ulpi_write(ulpi, ULPI_CLR(ULPI_OTG_CTRL), ULPI_OTG_CTRL_DP_PULLDOWN | ULPI_OTG_CTRL_DM_PULLDOWN);
+}
+
+static bool ci_hdrc_msm_chg_contact(struct ulpi *ulpi)
+{
+	bool contact = false;
+	int status, i;
+
+	ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), CHG_DET_DCD_EN);
+
+	for (i = 0; i < 15 && !contact; i++) {
+		msleep(50);
+
+		status = ulpi_read(ulpi, ULPI_CHG_DET_STATUS);
+		contact = status >= 0 && (status & CHG_DET_DCD);
+	}
+
+	ulpi_write(ulpi, ULPI_CLR(ULPI_CHG_DET_CTRL), CHG_DET_DCD_EN);
+	usleep_range(1000, 1200);
+
+	return contact;
+}
+
+static enum ci_hdrc_msm_charger ci_hdrc_msm_chg_detect(struct ci_hdrc *ci)
+{
+	struct ulpi *ulpi = ci->ulpi;
+	bool contact, vout;
+	int i;
+
+	ci_hdrc_msm_chg_reset(ulpi);
+	usleep_range(100, 200);
+
+	for (i = 0; i < 3; i++) {
+		contact = ci_hdrc_msm_chg_contact(ulpi);
+
+		ci_hdrc_msm_chg_source(ulpi, 0);
+		vout = ci_hdrc_msm_chg_vout(ulpi);
+		ulpi_write(ulpi, ULPI_CLR(ULPI_CHG_DET_CTRL), CHG_DET_MASK);
+		msleep(20);
+
+		if (contact || vout || !ci->platdata->vbus_extcon.connected)
+			break;
+	}
+
+	if (!vout)
+		return CHARGER_SDP;
+
+	ci_hdrc_msm_chg_source(ulpi, CHG_DET_SRC_DM);
+	vout = ci_hdrc_msm_chg_vout(ulpi);
+	ulpi_write(ulpi, ULPI_CLR(ULPI_CHG_DET_CTRL), CHG_DET_MASK);
+	msleep(20);
+
+	if (!vout)
+		return CHARGER_CDP;
+
+	ci_hdrc_msm_chg_source(ulpi, 0);
+
+	if (!ci_hdrc_msm_chg_vout(ulpi))
+		return CHARGER_DCP;
+
+	for (i = 0; i < 40 && ci->platdata->vbus_extcon.connected; i++) {
+		msleep(50);
+
+		if (ci_hdrc_msm_chg_vout(ulpi))
+			continue;
+
+		msleep(20);
+
+		if (!ci_hdrc_msm_chg_vout(ulpi) && ci->platdata->vbus_extcon.connected)
+			return CHARGER_HVDCP;
+	}
+
+	return CHARGER_DCP;
+}
+
+static int ci_hdrc_msm_set_charger(enum power_supply_property psp, int value)
+{
+	union power_supply_propval val = { .intval = value };
+	struct power_supply *psy;
+	int ret;
+
+	psy = power_supply_get_by_name("smbb-usbin");
+	if (!psy)
+		return -ENODEV;
+
+	ret = power_supply_set_property(psy, psp, &val);
+	power_supply_put(psy);
+
+	return ret;
+}
+
+static int ci_hdrc_msm_request_9v(struct ci_hdrc *ci, struct ci_hdrc_msm *msm_ci)
+{
+	struct ulpi *ulpi = ci->ulpi;
+	int ret, uv, i;
+
+	ulpi_write(ulpi, ULPI_FUNC_CTRL, FUNC_CTRL_DP_PULLUP);
+	ret = ulpi_read(ulpi, ULPI_FUNC_CTRL);
+	if (ret != FUNC_CTRL_DP_PULLUP)
+		return ret < 0 ? ret : -EIO;
+
+	usleep_range(1000, 1200);
+	ulpi_write(ulpi, ULPI_CLR(ULPI_CHG_DET_CTRL), CHG_DET_MASK);
+	ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), CHG_DET_SRC_DM);
+	ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), CHG_DET_COMP_EN);
+	usleep_range(2000, 2500);
+
+	ret = ulpi_read(ulpi, ULPI_DEBUG);
+	if (ret < 0)
+		return ret;
+	if ((ret & LINESTATE_MASK) != LINESTATE_DP)
+		return -EIO;
+
+	ret = ulpi_write(ulpi, ULPI_SET(ULPI_CHG_DET_CTRL), CHG_DET_SRC_EN);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 25; i++) {
+		msleep(20);
+
+		ret = iio_read_channel_processed(msm_ci->vbus, &uv);
+		if (ret < 0)
+			return ret;
+
+		if (uv > HVDCP_VBUS_MAX_UV)
+			break;
+	}
+
+	dev_info(ci->dev->parent, "input voltage %d uV after 9V request\n", uv);
+
+	if (uv < HVDCP_VBUS_MIN_UV || uv > HVDCP_VBUS_MAX_UV)
+		return -ERANGE;
+
+	return ci_hdrc_msm_set_charger(POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT, HVDCP_INPUT_LIMIT_UV);
+}
+
+static void ci_hdrc_msm_charger_stop(struct ci_hdrc *ci)
+{
+	struct device *dev = ci->dev->parent;
+
+	ci_hdrc_msm_chg_reset(ci->ulpi);
+	phy_power_off(ci->phy);
+	phy_exit(ci->phy);
+	pm_relax(dev);
+}
+
+static void ci_hdrc_msm_charger_start(struct ci_hdrc *ci, struct ci_hdrc_msm *msm_ci)
+{
+	struct device *dev = ci->dev->parent;
+	enum ci_hdrc_msm_charger type;
+	int ret;
+
+	ci->charger_only = true;
+	pm_stay_awake(dev);
+
+	ret = hw_device_reset(ci);
+	if (ret) {
+		dev_err(dev, "charger detection failed: %d\n", ret);
+		pm_relax(dev);
+		ci->charger_only = false;
+		return;
+	}
+
+	type = ci_hdrc_msm_chg_detect(ci);
+	dev_info(dev, "%s charger\n", ci_hdrc_msm_charger_names[type]);
+	ci_hdrc_msm_set_charger(POWER_SUPPLY_PROP_USB_TYPE, ci_hdrc_msm_usb_types[type]);
+
+	if (type == CHARGER_HVDCP && hvdcp_9v) {
+		ret = ci_hdrc_msm_request_9v(ci, msm_ci);
+		if (!ret) {
+			msm_ci->hvdcp_active = true;
+			return;
+		}
+
+		dev_err(dev, "9V request failed: %d\n", ret);
+	}
+
+	ci_hdrc_msm_charger_stop(ci);
+	ci->charger_only = false;
+}
 
 static int ci_hdrc_msm_notify_event(struct ci_hdrc *ci, unsigned event)
 {
@@ -127,6 +384,17 @@ static int ci_hdrc_msm_notify_event(struct ci_hdrc *ci, unsigned event)
 		dev_dbg(dev, "CI_HDRC_CONTROLLER_STOPPED_EVENT received\n");
 		phy_power_off(ci->phy);
 		phy_exit(ci->phy);
+		break;
+	case CI_HDRC_CONTROLLER_VBUS_EVENT:
+		if (!msm_ci->vbus)
+			break;
+
+		if (ci->vbus_active) {
+			ci_hdrc_msm_charger_start(ci, msm_ci);
+		} else if (msm_ci->hvdcp_active) {
+			msm_ci->hvdcp_active = false;
+			ci_hdrc_msm_charger_stop(ci);
+		}
 		break;
 	default:
 		dev_dbg(dev, "unknown ci_hdrc event\n");
@@ -208,9 +476,20 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 
+	ci->vbus = devm_iio_channel_get(&pdev->dev, "vbus");
+	if (IS_ERR(ci->vbus)) {
+		if (PTR_ERR(ci->vbus) != -ENODEV)
+			return PTR_ERR(ci->vbus);
+		ci->vbus = NULL;
+	}
+
 	ci->base = devm_platform_ioremap_resource(pdev, 1);
 	if (IS_ERR(ci->base))
 		return PTR_ERR(ci->base);
+
+	ret = devm_device_init_wakeup(&pdev->dev);
+	if (ret)
+		return ret;
 
 	ci->rcdev.owner = THIS_MODULE;
 	ci->rcdev.ops = &ci_hdrc_msm_reset_ops;

@@ -28,6 +28,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/extcon-provider.h>
+#include <linux/iio/consumer.h>
 #include <linux/regulator/driver.h>
 
 #define SMBB_CHG_RT_STS		0x010
@@ -70,6 +71,8 @@
 #define BTC_CTRL_HOT_EXT_N	BIT(0)
 
 #define SMBB_USB_IMAX		0x344
+#define SMBB_USB_OVP_CTL	0x342
+#define OVP_CTL_VALID_DEB_20MS	GENMASK(1, 0)
 #define SMBB_USB_OTG_CTL	0x348
 #define OTG_CTL_EN		BIT(0)
 #define SMBB_USB_ENUM_TIMER_STOP 0x34e
@@ -113,6 +116,7 @@ struct smbb_charger {
 	unsigned int addr;
 	struct device *dev;
 	struct extcon_dev *edev;
+	struct iio_channel *usbin;
 
 	bool dc_disabled;
 	bool jeita_ext_temp;
@@ -120,6 +124,8 @@ struct smbb_charger {
 	struct mutex statlock;
 
 	unsigned int attr[_ATTR_CNT];
+	unsigned int vin_min;
+	enum power_supply_usb_type usb_type;
 
 	struct power_supply *usb_psy;
 	struct power_supply *dc_psy;
@@ -470,6 +476,14 @@ static irqreturn_t smbb_usb_valid_handler(int irq, void *_data)
 	struct smbb_charger *chg = _data;
 
 	smbb_set_line_flag(chg, irq, STATUS_USBIN_VALID);
+
+	if (!(chg->status & STATUS_USBIN_VALID)) {
+		chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+		if (chg->attr[ATTR_VIN_MIN] != chg->vin_min)
+			smbb_charger_attr_write(chg, ATTR_VIN_MIN, chg->vin_min);
+	}
+
 	extcon_set_state_sync(chg->edev, EXTCON_USB,
 				chg->status & STATUS_USBIN_VALID);
 	power_supply_changed(chg->usb_psy);
@@ -616,8 +630,21 @@ static int smbb_usbin_get_property(struct power_supply *psy,
 				(chg->status & STATUS_USBIN_VALID);
 		mutex_unlock(&chg->statlock);
 		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = chg->usb_type;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		val->intval = chg->attr[ATTR_USBIN_IMAX];
+		break;
+	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
+		val->intval = chg->attr[ATTR_VIN_MIN];
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		if (!chg->usbin)
+			return -ENODATA;
+
+		rc = iio_read_channel_processed(chg->usbin, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
 		val->intval = 2500000;
@@ -641,6 +668,20 @@ static int smbb_usbin_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smbb_charger_attr_write(chg, ATTR_USBIN_IMAX,
 				val->intval);
+		break;
+	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
+		if (!(chg->status & STATUS_USBIN_VALID))
+			return -ENODEV;
+
+		rc = smbb_charger_attr_write(chg, ATTR_VIN_MIN, val->intval);
+		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		if (!(chg->status & STATUS_USBIN_VALID))
+			return -ENODEV;
+
+		chg->usb_type = val->intval;
+		power_supply_changed(psy);
+		rc = 0;
 		break;
 	default:
 		rc = -EINVAL;
@@ -814,6 +855,16 @@ static enum power_supply_property smbb_charger_properties[] = {
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
 };
 
+static enum power_supply_property smbb_usbin_properties[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_USB_TYPE,
+};
+
 static enum power_supply_property smbb_battery_properties[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
@@ -854,6 +905,9 @@ static const struct reg_off_mask_default {
 
 	/* Enable battery temperature comparators */
 	{ SMBB_BAT_BTC_CTRL, BTC_CTRL_COMP_EN, BTC_CTRL_COMP_EN },
+
+	/* Debounce USB insertion and removal for 20 ms */
+	{ SMBB_USB_OVP_CTL, OVP_CTL_VALID_DEB_20MS, OVP_CTL_VALID_DEB_20MS },
 
 	/* Stop USB enumeration timer */
 	{ SMBB_USB_ENUM_TIMER_STOP, ENUM_TIMER_STOP, ENUM_TIMER_STOP },
@@ -914,8 +968,12 @@ static const struct power_supply_desc bat_psy_desc = {
 static const struct power_supply_desc usb_psy_desc = {
 	.name = "smbb-usbin",
 	.type = POWER_SUPPLY_TYPE_USB,
-	.properties = smbb_charger_properties,
-	.num_properties = ARRAY_SIZE(smbb_charger_properties),
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP),
+	.properties = smbb_usbin_properties,
+	.num_properties = ARRAY_SIZE(smbb_usbin_properties),
 	.get_property = smbb_usbin_get_property,
 	.set_property = smbb_usbin_set_property,
 	.property_is_writeable = smbb_charger_writable_property,
@@ -996,6 +1054,13 @@ static int smbb_charger_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	chg->usbin = devm_iio_channel_get(&pdev->dev, "usbin");
+	if (IS_ERR(chg->usbin)) {
+		if (PTR_ERR(chg->usbin) != -ENODEV)
+			return PTR_ERR(chg->usbin);
+		chg->usbin = NULL;
+	}
+
 	rc = of_property_read_u32(pdev->dev.of_node, "reg", &chg->addr);
 	if (rc) {
 		dev_err(&pdev->dev, "missing or invalid 'reg' property\n");
@@ -1024,6 +1089,8 @@ static int smbb_charger_probe(struct platform_device *pdev)
 			return rc;
 		}
 	}
+
+	chg->vin_min = chg->attr[ATTR_VIN_MIN];
 
 	bat_cfg.drv_data = chg;
 	bat_cfg.fwnode = dev_fwnode(&pdev->dev);

@@ -1919,8 +1919,11 @@ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
 			usb_phy_set_event(ci->usb_phy, USB_EVENT_NONE);
 	}
 
-	if (ci->driver)
+	if (ci->driver && !ci->charger_only)
 		ci_hdrc_gadget_connect(_gadget, is_active);
+
+	if (!is_active)
+		ci->charger_only = false;
 
 	return ret;
 }
@@ -2154,7 +2157,7 @@ static int ci_udc_start(struct usb_gadget *gadget,
 		return retval;
 	}
 
-	if (ci->vbus_active)
+	if (ci->vbus_active && !ci->charger_only)
 		ci_hdrc_gadget_connect(gadget, 1);
 	else
 		usb_udc_vbus_handler(&ci->gadget, false);
@@ -2189,7 +2192,7 @@ static int ci_udc_stop(struct usb_gadget *gadget)
 	spin_lock_irqsave(&ci->lock, flags);
 	ci->driver = NULL;
 
-	if (ci->vbus_active) {
+	if (ci->vbus_active && !ci->charger_only) {
 		hw_device_state(ci, 0);
 		spin_unlock_irqrestore(&ci->lock, flags);
 		if (ci->platdata->notify_event)

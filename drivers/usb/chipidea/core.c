@@ -516,6 +516,7 @@ int hw_device_reset(struct ci_hdrc *ci)
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(hw_device_reset);
 
 static irqreturn_t ci_irq_handler(int irq, void *data)
 {
